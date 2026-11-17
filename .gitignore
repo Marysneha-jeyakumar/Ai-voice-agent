@@ -22,6 +22,9 @@ venv/
 # Google credentials
 credentials.json
 token.json
+# Google's default download name, and everything kept in the secrets folder
+client_secret*.json
+backend/secrets/
 *.pem
 *.key
 
@@ -32,3 +35,8 @@ token.json
 # OS
 .DS_Store
 Thumbs.db
+# RAG index (rebuilt by scripts/ingest_knowledge.py)
+backend/data/
+
+# Development logs
+*.log

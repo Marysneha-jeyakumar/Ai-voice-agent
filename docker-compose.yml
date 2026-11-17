@@ -1,0 +1,31 @@
+# Local PostgreSQL for development only. Production uses a managed PostgreSQL
+# (any standard provider); the application only needs DATABASE_URL.
+#
+#   docker compose up -d       start (credentials come from the git-ignored .env)
+#   docker compose down        stop (data is kept in the named volume)
+#   docker compose down -v     stop and erase the local data volume
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: taskforce-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-taskforce}
+    ports:
+      # Reachable from this computer only.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - taskforce_pgdata:/var/lib/postgresql/data
+      # Runs once, when the data volume is first created.
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  taskforce_pgdata:

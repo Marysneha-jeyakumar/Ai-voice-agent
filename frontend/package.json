@@ -2,13 +2,21 @@
   "name": "frontend",
   "version": "0.1.0",
   "private": true,
-"scripts": {
-  "dev": "next dev --webpack",
-  "build": "next build",
-  "start": "next start"
-},
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint",
+    "test": "node --test --experimental-strip-types tests/*.test.ts"
+  },
   "dependencies": {
+    "@livekit/components-react": "^2.9.25",
+    "livekit-client": "^2.24.1",
+    "livekit-server-sdk": "^2.20.0",
+    "lucide-react": "^1.73.0",
     "next": "16.4.6",
+    "next-auth": "^5.0.0-beta.32",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },

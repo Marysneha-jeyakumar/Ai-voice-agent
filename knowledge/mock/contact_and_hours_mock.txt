@@ -1,0 +1,16 @@
+Contact and Opening Hours (MOCK DATA)
+
+MOCK DATA: sample placeholder text used to test the document loader. It is NOT real TaskForce AI information. Replace it with verified answers from INFORMATION_NEEDED.md, sections 3, 7 and 10.
+
+Sample opening hours:
+Monday to Friday, 9:00 am to 5:00 pm (sample).
+Saturday, 9:00 am to 1:00 pm (sample).
+Closed on Sundays and public holidays (sample).
+
+Sample contact details:
+Phone (sample): +94 11 000 0000.
+Email (sample): hello@example.com.
+Enquiries are answered within one working day (sample).
+
+Sample handover:
+When the assistant cannot answer, it suggests calling the sample phone number above during opening hours.
