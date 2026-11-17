@@ -48,3 +48,6 @@ uv run fastapi dev main.py
 Voice Agent:
 cd agent
 lk agent dev
+
+## Command to start the complete project
+powershell -ExecutionPolicy Bypass -File scripts\start-all.ps1
