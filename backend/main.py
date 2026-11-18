@@ -12,9 +12,11 @@ from app.routers import (
     calendar_availability,
     calendar_booking,
     calls,
+    employees,
     knowledge,
     leads,
     portal,
+    transfers,
 )
 from fastapi import FastAPI
 
@@ -78,6 +80,8 @@ app.include_router(appointments.router)
 app.include_router(calls.router)
 app.include_router(admin.router)
 app.include_router(portal.router)
+app.include_router(employees.router)
+app.include_router(transfers.router)
 
 
 @app.get("/")

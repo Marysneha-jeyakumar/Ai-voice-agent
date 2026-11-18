@@ -790,3 +790,46 @@ def test_the_meeting_status_survives_in_postgresql(lead_pg_factory, monkeypatch)
             "done",
             "confirmed",
         ) and row.meeting_marked_at is not None
+
+
+def test_the_dashboard_reports_where_the_invitation_went(client, sqlite_factory):
+    appointment_id = past_appointment(sqlite_factory)
+
+    plain = get(client, "/api/admin/appointments").json()["items"][0]
+    assert (
+        plain["invitation_email"] == plain["email"]
+    )  # no separate address: the customer's own
+
+    with sqlite_factory() as session:
+        row = session.get(Appointment, appointment_id)
+        lead_id = str(row.lead_id)
+        row.invitation_email = "chosen@example.org"
+        session.commit()
+
+    item = get(client, "/api/admin/appointments").json()["items"][0]
+    detail = get(client, f"/api/admin/leads/{lead_id}").json()["lead"]["appointment"]
+    assert (
+        item["invitation_email"] == "chosen@example.org"
+        and item["email"] != item["invitation_email"]
+    )
+    assert detail["invitation_email"] == "chosen@example.org"
+
+
+def test_the_dashboard_reports_the_customer_email_status_and_an_on_calendar_invitation(
+    client, sqlite_factory
+):
+    appointment_id = past_appointment(sqlite_factory)
+    with sqlite_factory() as session:
+        row = session.get(Appointment, appointment_id)
+        row.customer_invitation_status, row.customer_email_status = (
+            "on_calendar",
+            "sent",
+        )
+        session.commit()
+
+    item = get(client, "/api/admin/appointments").json()["items"][0]
+
+    assert (item["customer_invitation_status"], item["customer_email_status"]) == (
+        "on_calendar",
+        "sent",
+    )

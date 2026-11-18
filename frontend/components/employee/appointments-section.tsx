@@ -6,7 +6,7 @@ import { RetryButton } from "@/components/retry-button";
 import { Button, EmptyState, ErrorMessage, Pagination, Select, StatusBadge, Table, Td, Th } from "@/components/ui";
 import { BackendError, describeBackendError } from "@/lib/backend";
 import { PAGE_SIZE, getAppointments } from "@/lib/data";
-import { formatRange, label } from "@/lib/format";
+import { formatRange, invitationDiffers, label } from "@/lib/format";
 
 export async function AppointmentsSection({ params }: { params: { status: string; page: number } }) {
   const { status, page } = params;
@@ -42,7 +42,7 @@ export async function AppointmentsSection({ params }: { params: { status: string
             <tbody>
               {data.items.map((item) => (
                 <tr key={item.appointment_id}>
-                  <Td><span className="font-medium">{item.customer_name}</span><div className="text-xs text-slate-500">{item.email ?? ""}</div></Td>
+                  <Td><span className="font-medium">{item.customer_name}</span><div className="text-xs text-slate-500">{item.email ?? ""}</div>{invitationDiffers(item.email, item.invitation_email) && <div className="mt-0.5 text-xs text-amber-800">Invitation sent to: {item.invitation_email}</div>}</Td>
                   <Td>{formatRange(item.start_at, item.end_at, item.timezone)}</Td>
                   <Td>{label(item.interested_service)}</Td>
                   <Td><StatusBadge status={item.status} /></Td>
@@ -51,7 +51,12 @@ export async function AppointmentsSection({ params }: { params: { status: string
                       <a className="inline-flex items-center gap-1 font-medium text-brand underline" href={item.meet_url} target="_blank" rel="noopener noreferrer"><Video className="size-4" aria-hidden /> Open</a>
                     ) : "-"}
                   </Td>
-                  <Td><StatusBadge status={item.customer_invitation_status} /></Td>
+                  <Td>
+                    <StatusBadge status={item.customer_invitation_status} />
+                    {item.customer_email_status !== "disabled" && (
+                      <div className="mt-1 text-xs text-slate-500">Email: <StatusBadge status={item.customer_email_status} /></div>
+                    )}
+                  </Td>
                   <Td>
                     <div className="grid gap-2">
                       <StatusBadge status={item.team_notification_status} />

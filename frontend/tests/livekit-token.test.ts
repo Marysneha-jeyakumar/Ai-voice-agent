@@ -20,7 +20,7 @@ test("the token is for one room and one participant, with the existing agent dis
   assert.equal(verified.video?.roomJoin, true);
   assert.equal(verified.video?.roomAdmin, undefined);
   assert.equal(verified.video?.canPublish, true);
-  assert.equal(verified.video?.canPublishData, false);
+  assert.equal(verified.video?.canPublishData, true); // needed for the on-screen cards (LiveKit RPC)
   assert.equal(verified.roomConfig?.agents?.[0]?.agentName, "my-agent");
   assert.equal(verified.attributes?.language, "ta");
   assert.equal(verified.attributes?.client, "web"); // the agent insists on the on-screen confirmation

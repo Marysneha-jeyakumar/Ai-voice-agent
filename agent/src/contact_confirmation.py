@@ -351,6 +351,7 @@ class ContactSession:
                 "meet_url": body.get("meet_url"),
                 "customer_invitation_status": body.get("customer_invitation_status"),
                 "team_notification_status": body.get("team_notification_status"),
+                "customer_email_status": body.get("customer_email_status"),
                 "signed_in": self.profile is not None,
             },
         )

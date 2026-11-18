@@ -3,6 +3,7 @@ import Link from "next/link";
 export const TABS = [
   { id: "customers", label: "Customers and Leads" },
   { id: "appointments", label: "Appointments" },
+  { id: "calls", label: "Call History" },
 ] as const;
 
 export type TabId = (typeof TABS)[number]["id"];

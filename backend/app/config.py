@@ -74,6 +74,21 @@ class Settings(BaseSettings):
     demo_duration_minutes: int = 30
     slot_interval_minutes: int = 30
     max_availability_slots: int = 3
+    # Human support (transfer of a call to a team member). Kept apart from the Calendar settings above.
+    # Times are HH:MM in HUMAN_SUPPORT_TIMEZONE, checked when a transfer is requested. The working
+    # days are deliberately NOT assumed: while HUMAN_SUPPORT_DAYS is empty, human support is closed.
+    # For local testing outside office hours, set START=00:00, END=23:59 and all seven days in .env.
+    human_support_start: str = "09:30"
+    human_support_end: str = "17:30"
+    human_support_days: str | None = None
+    human_support_timezone: str = "Asia/Colombo"
+    # An employee who chose Available counts as online only while a heartbeat is this recent.
+    employee_heartbeat_seconds: int = 10
+    employee_availability_expiry_seconds: int = 30
+    # How long a customer waits for someone to accept, and how long an accepted request may go
+    # without a human connection (Phase 2 reuses it) before the employee is released.
+    transfer_waiting_timeout_seconds: int = 60
+    transfer_connect_deadline_seconds: int = 60
     # Parts of the day a caller can ask for, as HH:MM-HH:MM.
     period_morning: str = "09:30-12:00"
     period_afternoon: str = "12:00-17:00"
@@ -83,6 +98,11 @@ class Settings(BaseSettings):
     # Internal "new booking" email to the company, through Resend (https://resend.com).
     # The customer's invitation is the Google Calendar invitation, not an email from here.
     # All three must be set to send it; otherwise the status is "not_configured".
+    # Direct booking-confirmation email to the customer (separate from the Google Calendar
+    # invitation and from the internal email). OFF until you own a sending domain verified in
+    # Resend: Resend's test sender (onboarding@resend.dev) can only reach your own account.
+    customer_confirmation_email_enabled: bool = False
+    customer_confirmation_from_email: str | None = None
     resend_api_key: SecretStr | None = None
     resend_from_email: str | None = None
     taskforce_notification_email: str | None = None

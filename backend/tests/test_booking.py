@@ -67,6 +67,7 @@ class FakeGoogle:
         )
         self.fail_with: Reply | None = None
         self.meet_count = 0
+        self.organizer: str | None = None  # the calendar owner, as Google reports it
 
     # requests.Session API used by app.google_calendar
     def post(self, url, json=None, timeout=None):
@@ -153,6 +154,8 @@ class FakeGoogle:
     def _view(self, event):
         view = {k: v for k, v in event.items() if not k.startswith("_")}
         view["id"] = event["id"]
+        if self.organizer:
+            view["organizer"] = {"email": self.organizer, "self": True}
         if "_request_id" not in event:
             return view
         mode = self.meet_mode
@@ -204,9 +207,15 @@ class FakeResend:
     def __init__(self) -> None:
         self.sent: list[dict] = []
         self.fail = False
+        self.fail_customer = False
 
     def post(self, url, headers=None, json=None, timeout=None):
-        if self.fail:
+        if self.fail or (
+            self.fail_customer
+            and (headers or {})
+            .get("Idempotency-Key", "")
+            .startswith("customer-booking")
+        ):
             raise requests.ConnectionError("down")
         self.sent.append({"url": url, "headers": headers, "json": json})
         return Reply(200, {"id": "email-1"})
@@ -973,3 +982,345 @@ def test_a_failed_team_email_still_returns_the_confirmed_booking_with_its_invita
         and data["customer_invitation_status"] == "sent"
     )
     assert data["invitation_email"] == "work@company.com" and data["meet_url"]
+
+
+def test_the_confirmed_email_is_the_invitation_recipient_even_when_the_customer_record_holds_an_older_one(
+    client, sqlite_factory, google, resend
+):
+    """A customer record found by phone keeps its old (e.g. misheard) email, as the capture rules intend.
+    The booking must still invite the address the customer confirmed, and create nothing extra."""
+
+    old = make_customer(client, email="jjohn.smith@example.com", phone="+94771234567")
+    again = client.post(  # the same person, now with the right email, matched by phone
+        "/api/leads/capture",
+        json={
+            "full_name": "Nimal Perera",
+            "email": "john.smith@example.com",
+            "phone": "+94771234567",
+            "preferred_language": "en",
+            "contact_consent": True,
+            "demo_requested": True,
+        },
+        headers=HEADERS,
+    ).json()
+    assert again["customer_id"] == old["customer_id"] and again["notices"] == [
+        "existing_contact_not_changed"
+    ]
+
+    response = book(client, booking(again, invitation_email="john.smith@example.com"))
+
+    assert (
+        response.status_code == 201
+        and response.json()["invitation_email"] == "john.smith@example.com"
+    )
+    assert [a["email"] for a in google.invitations()[0]["json"]["attendees"]] == [
+        "john.smith@example.com"
+    ]
+    with sqlite_factory() as session:
+        customers = list(session.scalars(select(Customer)))
+        assert (
+            len(customers) == 1 and customers[0].email == "jjohn.smith@example.com"
+        )  # the record is not rewritten
+        assert len(session.scalars(select(Appointment)).all()) == 1
+    assert len(google.inserts()) == 1 and len(resend.sent) == 1
+
+
+# ---- an honest invitation status, and a correct guest list on retry ---------------------------------------------
+
+
+def test_a_customer_who_owns_the_calendar_is_told_it_is_on_their_calendar_not_that_an_email_was_sent(
+    client, google, resend
+):
+    customer = make_customer(client)  # nimal@example.com
+    google.organizer = (
+        "nimal@example.com"  # the connected calendar is the customer's own account
+    )
+
+    response = book(client, booking(customer))
+
+    data = response.json()
+    assert response.status_code == 201 and data["booking_status"] == "confirmed"
+    assert data["customer_invitation_status"] == "on_calendar"
+    assert (
+        google.invitations() == []
+    )  # nothing is sent to the owner about their own event
+    assert (
+        data["meet_url"] and len(resend.sent) == 1
+    )  # the Meet link and the internal email are unaffected
+
+
+def test_a_customer_who_is_not_the_organizer_gets_an_invitation_request_marked_sent(
+    client, google, resend
+):
+    customer = make_customer(client)
+    google.organizer = "calendar.owner@company.test"
+
+    data = book(client, booking(customer)).json()
+
+    invitation = google.invitations()
+    assert data["customer_invitation_status"] == "sent" and len(invitation) == 1
+    assert [a["email"] for a in invitation[0]["json"]["attendees"]] == [
+        "nimal@example.com"
+    ]
+    assert (
+        invitation[0]["params"]["sendUpdates"] == "all"
+        and invitation[0]["params"]["conferenceDataVersion"] == 1
+    )
+
+
+def _fail_the_invitation_once(client, google, monkeypatch, customer, **overrides):
+    """Book, but let Google refuse the invitation step, leaving a pending booking and its event."""
+
+    body = booking(customer, **overrides)
+    original = google.request
+
+    def failing(method, url, params=None, json=None, timeout=None):
+        if method == "PATCH" and (params or {}).get("sendUpdates") == "all":
+            return Reply(500, {})
+        return original(method, url, params=params, json=json, timeout=timeout)
+
+    monkeypatch.setattr(google, "request", failing)
+    assert book(client, body).status_code == 503
+    monkeypatch.setattr(google, "request", original)
+    return body
+
+
+def test_a_retry_replaces_the_customers_old_profile_address_and_keeps_every_other_guest(
+    client, google, resend, monkeypatch
+):
+    customer = make_customer(client)  # profile email nimal@example.com
+    body = _fail_the_invitation_once(
+        client, google, monkeypatch, customer, invitation_email="chosen@workmail.com"
+    )
+    event = next(iter(google.events.values()))
+    event[
+        "attendees"
+    ] = [  # as left by an earlier attempt: an employee, and the old profile address
+        {"email": "employee@taskforce.test", "displayName": "Staff"},
+        {"email": "nimal@example.com"},
+    ]
+    meet_before, event_id = (
+        google._view(event)["conferenceData"]["entryPoints"][0]["uri"],
+        event["id"],
+    )
+
+    response = book(client, body)
+
+    assert (
+        response.status_code == 201
+        and response.json()["invitation_email"] == "chosen@workmail.com"
+    )
+    assert [a["email"] for a in event["attendees"]] == [
+        "employee@taskforce.test",
+        "chosen@workmail.com",
+    ]
+    assert (
+        len(google.events) == 1
+        and len(google.inserts()) == 1
+        and event["id"] == event_id
+    )  # no second event
+    assert (
+        google._view(event)["conferenceData"]["entryPoints"][0]["uri"] == meet_before
+    )  # same Meet link
+
+
+def test_the_organizer_and_unrelated_guests_are_never_removed(
+    client, google, resend, monkeypatch
+):
+    customer = make_customer(client)
+    google.organizer = (
+        "nimal@example.com"  # the profile address is ALSO the organizer here
+    )
+    body = _fail_the_invitation_once(
+        client, google, monkeypatch, customer, invitation_email="chosen@workmail.com"
+    )
+    event = next(iter(google.events.values()))
+    event["attendees"] = [
+        {"email": "nimal@example.com", "organizer": True},
+        {"email": "partner@other.test"},
+    ]
+
+    book(client, body)
+
+    assert [a["email"] for a in event["attendees"]] == [
+        "nimal@example.com",
+        "partner@other.test",
+        "chosen@workmail.com",
+    ]
+
+
+def test_without_a_chosen_address_an_existing_attendee_is_left_alone(
+    client, google, resend, monkeypatch
+):
+    customer = make_customer(client)
+    body = _fail_the_invitation_once(client, google, monkeypatch, customer)
+    event = next(iter(google.events.values()))
+    event["attendees"] = [
+        {"email": "nimal@example.com"},
+        {"email": "employee@taskforce.test"},
+    ]
+
+    response = book(client, body)
+
+    assert response.json()["customer_invitation_status"] == "sent"
+    assert [a["email"] for a in event["attendees"]] == [
+        "nimal@example.com",
+        "employee@taskforce.test",
+    ]
+
+
+# ---- the separate confirmation email to the customer (off until a verified domain exists) -----------------------
+
+
+@pytest.fixture
+def customer_email_on(monkeypatch):
+    monkeypatch.setattr(settings, "customer_confirmation_email_enabled", True)
+    monkeypatch.setattr(
+        settings,
+        "customer_confirmation_from_email",
+        "TaskForce AI <bookings@mail.example.test>",
+    )
+
+
+def _to_customers(resend):
+    return [
+        m
+        for m in resend.sent
+        if m["headers"]["Idempotency-Key"].startswith("customer-booking")
+    ]
+
+
+def test_the_customer_email_is_off_by_default_and_nothing_extra_is_sent(
+    client, google, resend
+):
+    customer = make_customer(client)
+
+    data = book(client, booking(customer)).json()
+
+    assert data["customer_email_status"] == "disabled" and _to_customers(resend) == []
+    assert len(resend.sent) == 1  # only the internal email
+
+
+def test_the_customer_gets_one_confirmation_at_the_confirmed_address(
+    client, google, resend, customer_email_on
+):
+    customer = make_customer(client)
+    body = booking(customer, invitation_email="chosen@workmail.com")
+
+    first, again = book(client, body), book(client, body)
+
+    sent = _to_customers(resend)
+    assert (
+        first.json()["customer_email_status"] == "sent"
+        and again.json()["customer_email_status"] == "sent"
+    )
+    assert (
+        len(sent) == 1 and len(resend.sent) == 2
+    )  # one internal, one customer, however often it is repeated
+    message = sent[0]["json"]
+    assert message["to"] == [
+        "chosen@workmail.com"
+    ]  # the confirmed address, not the profile email
+    assert message["from"] == "TaskForce AI <bookings@mail.example.test>"
+    assert (
+        sent[0]["headers"]["Idempotency-Key"]
+        == f"customer-booking-{first.json()['appointment_id']}"
+    )
+    for expected in (
+        "Nimal Perera",
+        first.json()["appointment_id"],
+        "14:00 to 14:30 (Asia/Colombo)",
+        first.json()["meet_url"],
+    ):
+        assert expected in message["text"] and expected in message["html"]
+    assert "nimal@example.com" not in str(message)
+
+
+def test_the_customer_email_never_uses_the_resend_test_sender(
+    client, google, resend, monkeypatch
+):
+    monkeypatch.setattr(settings, "customer_confirmation_email_enabled", True)
+    monkeypatch.setattr(
+        settings, "customer_confirmation_from_email", "onboarding@resend.dev"
+    )
+    customer = make_customer(client)
+
+    data = book(client, booking(customer)).json()
+
+    assert data["customer_email_status"] == "disabled" and _to_customers(resend) == []
+
+
+def test_the_customer_email_needs_a_sender_address_and_a_key(
+    client, google, resend, monkeypatch
+):
+    monkeypatch.setattr(
+        settings, "customer_confirmation_email_enabled", True
+    )  # but no sender set
+    customer = make_customer(client)
+
+    assert book(client, booking(customer)).json()["customer_email_status"] == "disabled"
+
+
+def test_a_failed_customer_email_keeps_the_booking_and_a_repeat_sends_it_once(
+    client, sqlite_factory, google, resend, customer_email_on
+):
+    customer = make_customer(client)
+    body = booking(customer)
+    resend.fail_customer = True
+
+    first = book(client, body)
+
+    assert first.status_code == 201 and first.json()["booking_status"] == "confirmed"
+    assert (
+        first.json()["customer_email_status"] == "failed"
+        and first.json()["customer_invitation_status"] == "sent"
+    )
+    assert (
+        first.json()["team_notification_status"] == "sent"
+        and len(google.inserts()) == 1
+    )
+
+    resend.fail_customer = False
+    retry = book(client, body)  # the same booking again: only the email is retried
+
+    assert retry.status_code == 200 and retry.json()["customer_email_status"] == "sent"
+    assert (
+        len(_to_customers(resend)) == 1
+        and len(google.inserts()) == 1
+        and len(google.invitations()) == 1
+    )
+    with sqlite_factory() as session:
+        assert len(session.scalars(select(Appointment)).all()) == 1
+
+
+def test_the_customer_email_is_independent_of_the_calendar_invitation_status(
+    client, google, resend, customer_email_on
+):
+    customer = make_customer(client)
+    google.organizer = "nimal@example.com"  # on_calendar: Google sends no email
+
+    data = book(client, booking(customer)).json()
+
+    assert (
+        data["customer_invitation_status"] == "on_calendar"
+        and data["customer_email_status"] == "sent"
+    )
+
+
+def test_appointments_confirmed_before_the_feature_was_enabled_are_never_emailed_later(
+    client, google, resend, monkeypatch
+):
+    customer = make_customer(client)
+    body = booking(customer)
+    book(client, body)  # confirmed while the feature was off
+    monkeypatch.setattr(settings, "customer_confirmation_email_enabled", True)
+    monkeypatch.setattr(
+        settings, "customer_confirmation_from_email", "bookings@mail.example.test"
+    )
+
+    again = book(client, body)
+
+    assert (
+        again.json()["customer_email_status"] == "disabled"
+        and _to_customers(resend) == []
+    )

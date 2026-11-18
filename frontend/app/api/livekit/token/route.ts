@@ -1,6 +1,6 @@
-import { RoomServiceClient } from "livekit-server-sdk";
 import { NextResponse } from "next/server";
 
+import { recordCallAttempt } from "@/lib/backend";
 import { getSession } from "@/lib/session";
 import { createCallToken, parseLanguage } from "@/lib/livekit-token";
 import { createLimiter, positiveInt } from "@/lib/rate-limit";
@@ -11,7 +11,6 @@ import { createLimiter, positiveInt } from "@/lib/rate-limit";
 const HOUR = 60 * 60 * 1000;
 const guestLimiter = createLimiter(positiveInt(process.env.GUEST_CALLS_PER_HOUR, 5), HOUR);
 const userLimiter = createLimiter(positiveInt(process.env.USER_CALLS_PER_HOUR, 15), HOUR);
-const MAX_CALL_SECONDS = positiveInt(process.env.MAX_CALL_SECONDS, 600);
 
 export async function POST(request: Request) {
   const apiKey = process.env.LIVEKIT_API_KEY;
@@ -55,12 +54,9 @@ export async function POST(request: Request) {
     { room, identity, language: parseLanguage(language), userId },
   );
 
-  // Backstop for the call length: the page ends the call itself, and this closes the room
-  // if the page does not. A timer lives in this process only (see the README limitations).
-  const restUrl = serverUrl.replace(/^wss:/, "https:").replace(/^ws:/, "http:");
-  setTimeout(() => {
-    new RoomServiceClient(restUrl, apiKey, apiSecret).deleteRoom(room).catch(() => undefined);
-  }, (MAX_CALL_SECONDS + 30) * 1000).unref();
+  // The call is on record from here, even if the customer never reaches the assistant. Only calls that
+  // passed the checks above get here: rate-limited or unconfigured requests leave no record.
+  await recordCallAttempt({ room, language: parseLanguage(language), userId });
 
-  return NextResponse.json({ token, serverUrl, room, maxSeconds: MAX_CALL_SECONDS });
+  return NextResponse.json({ token, serverUrl, room });
 }

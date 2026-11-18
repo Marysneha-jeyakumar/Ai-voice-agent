@@ -86,8 +86,8 @@ const tones = {
 
 const STATUS_TONES: Record<string, keyof typeof tones> = {
   pending: "amber", approved: "blue", demo_booked: "green", follow_up: "red", completed: "green", closed: "gray",
-  confirmed: "green", failed: "red", sent: "green", sending: "amber", not_configured: "gray",
-  in_progress: "blue", scheduled: "gray", done: "green", not_done: "amber", completed_call: "green", disconnected: "amber", skipped: "gray",
+  confirmed: "green", failed: "red", sent: "green", sending: "amber", not_configured: "gray", on_calendar: "blue", disabled: "gray", connecting: "amber", available: "green", busy: "amber", offline: "gray",
+  in_progress: "blue", no_conversation: "gray", service_interest: "blue", demo_requested: "blue", general_enquiry: "gray", scheduled: "gray", done: "green", not_done: "amber", completed_call: "green", disconnected: "amber", skipped: "gray",
 };
 
 export function Badge({ children, tone }: { children: ReactNode; tone?: keyof typeof tones }) {

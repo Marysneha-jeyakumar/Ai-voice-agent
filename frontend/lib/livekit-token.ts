@@ -39,7 +39,10 @@ export async function createCallToken(
     room: call.room, // valid for this one room only
     canPublish: true,
     canSubscribe: true,
-    canPublishData: false,
+    // LiveKit RPC (the contact card and the booking card) travels as data messages in BOTH
+    // directions, including the browser's acknowledgement. Without this the agent's card arrives but
+    // the agent sees a timeout and the customer's Confirm click cannot get back to the agent.
+    canPublishData: true,
   });
 
   token.roomConfig = new RoomConfiguration({

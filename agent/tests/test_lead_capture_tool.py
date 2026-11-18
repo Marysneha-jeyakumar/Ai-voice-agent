@@ -589,7 +589,8 @@ def test_the_voice_pipeline_is_untouched():
     assistant = agent.Assistant()
 
     assert assistant.llm.model == "claude-sonnet-4-6"
-    assert 'model="whisper-large-v3-turbo"' in source and "detect_language=True" in source
+    # Recognition now follows the conversation language (the approved change): same model, no per-utterance guessing.
+    assert 'model="whisper-large-v3-turbo"' in source and "detect_language=False" in source and "detect_language=True" not in source
     assert "azure.TTS(" in source and 'voice="en-IN-NeerjaNeural"' in source
     assert 'inference.VAD' in source and 'model="silero"' in source
     assert 'turn_detection="vad"' in source

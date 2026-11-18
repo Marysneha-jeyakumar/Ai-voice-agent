@@ -197,8 +197,9 @@ async def test_a_general_enquiry_call_is_started_finished_and_summarised_once(ba
 
     assert backend.starts == [
         {
-            "session_id": "room-1:job-1",
+            "session_id": "room-1",  # the LiveKit room name, shared with the website's record
             "started_at": backend.starts[0]["started_at"],
+            "status": "in_progress",  # the agent joined
             "language": "en",
         }
     ]
@@ -618,7 +619,8 @@ def test_the_session_id_is_stable_and_valid_for_the_backend():
 
     tracker = create_tracker("job-9", "room-x")
 
-    assert tracker.session_id == "room-x:job-9"
+    assert tracker.session_id == "room-x"  # the room name: the website creates the record with it
+    assert create_tracker("job-10", "room-x").session_id == tracker.session_id  # a re-dispatch finds it
     assert (
         re.match(r"^[\w.:\-]+$", tracker.session_id) and len(tracker.session_id) <= 128
     )
@@ -688,3 +690,248 @@ async def test_a_guest_call_never_carries_a_user(backend):
     await tracker.finalize("completed")
 
     assert all("user_id" not in patch for patch in backend.patches)
+
+
+# ---- universal call logging: silence, noise, end reasons ----------------------------------------------------------
+
+
+def done_patches(stub: Stub) -> dict:
+    merged: dict = {}
+    for patch in stub.patches:
+        merged.update(patch)
+    return merged
+
+
+@pytest.mark.parametrize("lines", [(), (("assistant", "Hello! Welcome to TaskForce AI."),)])
+async def test_a_call_without_customer_speech_is_kept_with_no_claude_request(backend, lines):
+    tracker = tracker_for()
+    await tracker.start()
+    say(tracker, *lines)  # the assistant's greeting is not customer speech
+
+    await tracker.finalize("disconnected", "participant_disconnected")
+
+    merged = done_patches(backend)
+    assert merged["status"] == "disconnected" and merged["end_reason"] == "participant_disconnected"
+    assert merged["user_turn_count"] == 0 and merged["outcome"] == "no_conversation"
+    assert merged["summary"] == "Caller ended the call without providing any meaningful speech."
+    assert merged["summary_status"] == "skipped" and merged["follow_up_required"] is False
+    for link in ("customer_id", "lead_id", "appointment_id"):
+        assert link not in merged  # nothing is created for a silent caller
+    assert FakeClaude.requests_made() == []
+
+
+@pytest.mark.parametrize("noise", ["", "   ", ".", "...", "a", "?!", "1 2 3"])
+async def test_noise_and_empty_transcriptions_are_not_meaningful_speech(backend, noise):
+    tracker = tracker_for()
+    await tracker.start()
+    say(tracker, ("user", noise))
+
+    await tracker.finalize("disconnected", "participant_disconnected")
+
+    assert done_patches(backend)["outcome"] == "no_conversation"
+    assert FakeClaude.requests_made() == []
+
+
+@pytest.mark.parametrize("word", ["Hi there", "ஆம்", "ඔව්", "ok"])
+def test_short_real_words_in_any_supported_language_count_as_speech(word):
+    assert call_tracking.is_meaningful(word)
+
+
+async def test_a_real_conversation_still_gets_exactly_one_summary(backend):
+    tracker = tracker_for()
+    await tracker.start()
+    say(tracker, ("user", "What services do you offer?"))
+
+    first = tracker.finalize("completed", "unknown")
+    second = tracker.finalize("disconnected", "participant_disconnected")  # a duplicate callback
+    await first
+
+    assert first is second and len(FakeClaude.requests_made()) == 1
+    merged = done_patches(backend)
+    assert merged["user_turn_count"] == 1 and merged["end_reason"] == "unknown"
+    assert merged["status"] == "completed"  # the first finalization wins
+
+
+async def test_a_declined_summary_records_no_conversation_content_and_no_claude_request(backend):
+    tracker = tracker_for()
+    await tracker.start()
+    say(tracker, ("user", "Tell me about voice agents"))
+    tracker.decline_summary()
+
+    await tracker.finalize("completed", "unknown")
+
+    merged = done_patches(backend)
+    assert merged["summary_status"] == "skipped" and merged["outcome"] == "unknown"
+    assert "summary" not in merged and merged["user_turn_count"] == 1
+    assert FakeClaude.requests_made() == []
+
+
+async def test_a_failed_summary_keeps_the_call_metadata_and_marks_the_summary_failed(backend):
+    FakeClaude.error = RuntimeError("down")
+    tracker = tracker_for()
+    await tracker.start()
+    say(tracker, ("user", "I would like a demonstration"))
+
+    await tracker.finalize("disconnected", "participant_disconnected")
+
+    merged = done_patches(backend)
+    assert merged["status"] == "disconnected" and merged["end_reason"] == "participant_disconnected"
+    assert merged["user_turn_count"] == 1 and merged["summary_status"] == "failed"
+    assert len(FakeClaude.requests_made()) == 1  # not retried
+
+
+@pytest.mark.parametrize(
+    ("reason", "status", "end_reason"),
+    [
+        ("error", "failed", "agent_error"),
+        ("participant_disconnected", "disconnected", "participant_disconnected"),
+        ("job_shutdown", "completed", "unknown"),
+    ],
+)
+async def test_the_close_reason_decides_the_status_and_only_provable_end_reasons(
+    backend, reason, status, end_reason
+):
+    tracker = tracker_for()
+    await tracker.start()
+
+    tracker.on_close(SimpleNamespace(reason=SimpleNamespace(value=reason)))
+    await tracker.finalize("completed")
+
+    merged = done_patches(backend)
+    assert (merged["status"], merged["end_reason"]) == (status, end_reason)
+
+
+async def test_pressing_end_call_is_recorded_as_the_customer_ending_the_call(backend):
+    tracker = tracker_for()
+    await tracker.start()
+    say(tracker, ("user", "That is all, thank you"))
+
+    tracker.user_ended_call()  # the website's call.end message, just before it leaves
+    tracker.on_close(SimpleNamespace(reason=SimpleNamespace(value="participant_disconnected")))
+    await tracker.finalize("completed")
+
+    merged = done_patches(backend)
+    assert (merged["status"], merged["end_reason"]) == ("completed", "user_ended")
+
+
+async def test_an_agent_error_is_never_relabelled_as_the_customer_ending_the_call(backend):
+    tracker = tracker_for()
+    await tracker.start()
+    tracker.user_ended_call()
+
+    tracker.on_close(SimpleNamespace(reason=SimpleNamespace(value="error")))
+    await tracker.finalize("completed")
+
+    merged = done_patches(backend)
+    assert (merged["status"], merged["end_reason"]) == ("failed", "agent_error")
+
+
+async def test_a_confirmed_booking_keeps_its_links_when_the_customer_then_disconnects(backend):
+    tracker = tracker_for()
+    await tracker.start()
+    say(tracker, ("user", "Please book the demonstration"))
+    tracker.customer_saved(CUSTOMER, LEAD)
+    tracker.booked(APPOINTMENT)
+
+    await tracker.finalize("disconnected", "participant_disconnected")
+
+    merged = done_patches(backend)
+    assert merged["appointment_id"] == APPOINTMENT and merged["customer_id"] == CUSTOMER
+    assert merged["outcome"] == "demo_booked"  # the real booking wins over the AI wording
+
+
+# ---- interrupted speech and the in-memory conversation ----------------------------------------------------------
+
+
+def item_event(role, text, *, item_id, interrupted=False):
+    item = SimpleNamespace(type="message", role=role, text_content=text, id=item_id, interrupted=interrupted)
+    return SimpleNamespace(item=item)
+
+
+async def test_the_conversation_is_kept_in_order_from_greeting_to_last_turn(backend):
+    tracker = tracker_for()
+    await tracker.start()
+
+    tracker.on_item(item_event("assistant", "Hello! Welcome to TaskForce AI.", item_id="a1"))
+    tracker.on_item(item_event("user", "What services do you offer?", item_id="u1"))
+    tracker.on_item(item_event("assistant", "We build AI voice agents.", item_id="a2"))
+    tracker.on_item(item_event("user", "Thank you, that is all", item_id="u2"))
+
+    assert tracker.transcript.splitlines() == [
+        "Assistant: Hello! Welcome to TaskForce AI.",
+        "Customer: What services do you offer?",
+        "Assistant: We build AI voice agents.",
+        "Customer: Thank you, that is all",
+    ]
+    await tracker.finalize("completed", "unknown")
+    sent = FakeClaude.requests_made()[0]["messages"][0]["content"]
+    assert sent.index("Hello! Welcome") < sent.index("What services") < sent.index("that is all")
+
+
+async def test_an_interrupted_line_holds_only_what_was_spoken_and_is_marked(backend):
+    tracker = tracker_for()
+    await tracker.start()
+
+    # The SDK commits an interrupted reply with just the words that were played.
+    tracker.on_item(item_event("assistant", "We have times at nine thirty, ten", item_id="a1", interrupted=True))
+    tracker.on_item(item_event("user", "Ten o'clock please", item_id="u1"))
+    await tracker.finalize("completed", "unknown")
+
+    assert "Assistant (interrupted): We have times at nine thirty, ten" in FakeClaude.requests_made()[0]["messages"][0]["content"]
+    assert "(interrupted)" in call_tracking.SYSTEM_PROMPT
+    assert "Never treat anything after the cut as something the caller heard" in call_tracking.SYSTEM_PROMPT
+
+
+def test_text_that_was_generated_but_never_played_is_not_recorded_as_heard():
+    tracker = tracker_for()
+
+    tracker.on_item(item_event("assistant", "", item_id="a1", interrupted=True))  # cut off before any word
+    tracker.on_item(item_event("assistant", None, item_id="a2", interrupted=True))
+
+    assert tracker.transcript == ""
+
+
+def test_the_same_conversation_item_delivered_twice_is_kept_once():
+    tracker = tracker_for()
+    event = item_event("user", "I would like a demonstration", item_id="u1")
+
+    tracker.on_item(event)
+    tracker.on_item(event)
+
+    assert tracker.transcript == "Customer: I would like a demonstration"
+    assert tracker._meaningful_turns == 1
+
+
+def test_a_short_answer_is_a_real_customer_turn():
+    tracker = tracker_for()
+
+    for index, word in enumerate(["Yes", "No", "Tomorrow", "Ten o'clock"]):
+        tracker.on_item(item_event("user", word, item_id=f"u{index}"))
+
+    assert tracker._meaningful_turns == 4  # short replies are never counted as silence or noise
+
+
+async def test_a_cough_or_key_click_transcription_is_not_a_turn(backend):
+    tracker = tracker_for()
+    await tracker.start()
+
+    tracker.on_item(item_event("user", "...", item_id="u1"))
+    tracker.on_item(item_event("user", "", item_id="u2"))
+    await tracker.finalize("disconnected", "participant_disconnected")
+
+    assert done_patches(backend)["outcome"] == "no_conversation"
+    assert FakeClaude.requests_made() == []
+
+
+async def test_a_summary_after_interruptions_still_gets_the_real_booking_fact(backend):
+    tracker = tracker_for()
+    await tracker.start()
+    tracker.on_item(item_event("assistant", "Shall I book your demonstration for tomorrow at", item_id="a1", interrupted=True))
+    tracker.on_item(item_event("user", "Yes", item_id="u1"))
+    tracker.customer_saved(CUSTOMER, LEAD)
+    tracker.booked(APPOINTMENT)
+
+    await tracker.finalize("disconnected", "participant_disconnected")
+
+    assert "booked during this call: yes" in FakeClaude.requests_made()[0]["messages"][0]["content"]
+    assert done_patches(backend)["outcome"] == "demo_booked"

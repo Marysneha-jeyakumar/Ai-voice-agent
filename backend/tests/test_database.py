@@ -18,7 +18,7 @@ from alembic.config import Config
 from app.config import BACKEND_DIR, Settings, settings
 from app.db import session as db_session
 from app.db.base import Base
-from app.db.models import Customer, Lead
+from app.db.models import CallRecord, Customer, Lead
 from app.errors import ApiError
 from dotenv import dotenv_values
 from pydantic import SecretStr
@@ -619,3 +619,76 @@ def test_the_application_session_works_with_postgresql(monkeypatch, pg_url, migr
     db_session.check_connection()
 
     db_session.dispose_engine()
+
+
+# ---- call references (migration 0008) ---------------------------------------------------------------
+
+
+def test_existing_calls_are_numbered_oldest_first_and_the_sequence_continues(
+    alembic_config, migrated
+):
+    """History is numbered once, by start time with the UUID as tie-breaker, nothing is deleted,
+    and the sequence carries on from there (never COUNT or MAX + 1)."""
+
+    command.downgrade(alembic_config, "0007")
+    early = uuid.UUID("00000000-0000-0000-0000-00000000000b")
+    tie = uuid.UUID("00000000-0000-0000-0000-00000000000a")
+    late = uuid.UUID("00000000-0000-0000-0000-00000000000c")
+    with migrated.begin() as connection:
+        connection.execute(text("TRUNCATE call_records CASCADE"))
+        for call_id, session_id, started in (
+            (late, "s-late", "2026-01-03 10:00:00+00"),
+            (early, "s-early", "2026-01-01 10:00:00+00"),
+            (tie, "s-tie", "2026-01-01 10:00:00+00"),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO call_records (id, session_id, started_at) "
+                    "VALUES (:id, :session, :started)"
+                ),
+                {"id": call_id, "session": session_id, "started": started},
+            )
+
+    command.upgrade(alembic_config, "head")
+
+    with Session(migrated) as db:
+        numbers = {
+            row.session_id: row.call_number
+            for row in db.execute(text("SELECT session_id, call_number FROM call_records"))
+        }
+        assert numbers == {"s-tie": 1, "s-early": 2, "s-late": 3}  # tie broken by UUID
+        db.add(CallRecord(session_id="s-new", started_at=datetime.now(UTC)))
+        db.commit()
+        assert db.scalar(text("SELECT call_number FROM call_records WHERE session_id = 's-new'")) == 4
+        # Old rows keep unknown values unknown: connected is derived, the rest stays empty.
+        old = db.execute(
+            text("SELECT connected_at, end_reason, user_turn_count FROM call_records WHERE session_id = 's-late'")
+        ).one()
+        assert old.connected_at is not None and old.end_reason is None and old.user_turn_count is None
+
+
+def test_concurrent_calls_get_unique_numbers_that_are_not_reused(migrated):
+    import threading
+
+    with migrated.begin() as connection:
+        connection.execute(text("TRUNCATE call_records CASCADE"))
+
+    def create(index: int) -> None:
+        with Session(migrated) as db:
+            db.add(CallRecord(session_id=f"c-{index}", started_at=datetime.now(UTC)))
+            db.commit()
+
+    threads = [threading.Thread(target=create, args=(i,)) for i in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    with Session(migrated) as db:
+        numbers = [r[0] for r in db.execute(text("SELECT call_number FROM call_records ORDER BY 1"))]
+        assert len(numbers) == 20 and len(set(numbers)) == 20
+        db.execute(text("DELETE FROM call_records"))
+        db.commit()
+        db.add(CallRecord(session_id="after-delete", started_at=datetime.now(UTC)))
+        db.commit()
+        assert db.scalar(text("SELECT call_number FROM call_records")) > max(numbers)

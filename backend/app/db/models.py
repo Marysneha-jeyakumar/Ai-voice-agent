@@ -19,11 +19,15 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Sequence,
     String,
     Text,
     Uuid,
+    event,
     false,
     func,
+    select,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -213,7 +217,11 @@ class User(Base):
 
 
 APPOINTMENT_STATUSES = ("pending", "confirmed", "failed")
-INVITATION_STATUSES = ("pending", "sent", "failed")
+# sent: Google accepted the invitation request (not proof of inbox delivery).
+# on_calendar: the customer owns the calendar, so Google sends no email; the event is already there.
+INVITATION_STATUSES = ("pending", "sent", "failed", "on_calendar")
+# The separate booking-confirmation email to the customer (off until a verified domain is set up).
+CUSTOMER_EMAIL_STATUSES = ("disabled", "pending", "sending", "sent", "failed")
 NOTIFICATION_STATUSES = ("pending", "sending", "sent", "failed", "not_configured")
 # Marked by an employee after the meeting. Separate from the booking status.
 MEETING_STATUSES = ("scheduled", "done", "not_done")
@@ -261,6 +269,10 @@ class Appointment(Base):
     team_notification_status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending"
     )
+    # The direct confirmation email to the customer. Tracked apart from the Calendar invitation.
+    customer_email_status: Mapped[str] = mapped_column(
+        String(20), default="disabled", server_default="disabled"
+    )
     # Whether the meeting took place, set by hand by an employee (never by the booking).
     meeting_status: Mapped[str] = mapped_column(
         String(20), default="scheduled", server_default="scheduled"
@@ -290,6 +302,10 @@ class Appointment(Base):
             name="team_notification_status_valid",
         ),
         CheckConstraint(
+            _one_of("customer_email_status", CUSTOMER_EMAIL_STATUSES),
+            name="customer_email_status_valid",
+        ),
+        CheckConstraint(
             _one_of("meeting_status", MEETING_STATUSES), name="meeting_status_valid"
         ),
         CheckConstraint("end_at > start_at", name="ends_after_start"),
@@ -302,15 +318,31 @@ class Appointment(Base):
     )
 
 
-CALL_STATUSES = ("in_progress", "completed", "disconnected", "failed")
+# connecting: the website accepted the call and LiveKit has not joined the agent yet.
+CALL_STATUSES = ("connecting", "in_progress", "completed", "disconnected", "failed")
 # skipped: no summary was made (the caller declined it, or nothing was said).
 SUMMARY_STATUSES = ("pending", "completed", "failed", "skipped")
 CALL_OUTCOMES = (
+    "no_conversation",
     "general_enquiry",
+    "service_interest",
     "demo_requested",
     "demo_booked",
     "follow_up_required",
     "no_action",
+    "unknown",
+)
+# Only reasons that can really be told apart are ever written; the rest stay NULL.
+END_REASONS = (
+    "user_ended",
+    "participant_disconnected",
+    "network_error",
+    "connection_failed",
+    "agent_unavailable",
+    "inactivity_timeout",
+    "maximum_duration",
+    "agent_error",
+    "unknown",
 )
 SENTIMENTS = ("positive", "neutral", "negative", "unknown")
 
@@ -329,6 +361,12 @@ class CallRecord(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     # The agent's stable id for the call: repeating a request with it never duplicates.
     session_id: Mapped[str] = mapped_column(String(128), unique=True)
+    # The readable reference (CALL-000001). A PostgreSQL sequence hands the numbers out, so
+    # concurrent calls never share one, nothing is reused and a restart never resets it. Gaps
+    # are normal. It names the interaction, not the person, and is never a credential.
+    call_number: Mapped[int] = mapped_column(
+        Integer, Sequence("call_records_call_number_seq"), unique=True
+    )
     customer_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("customers.id", ondelete="RESTRICT")
     )
@@ -343,9 +381,15 @@ class CallRecord(Base):
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="RESTRICT")
     )
+    # started_at is when the website accepted the call; connected_at is when the voice agent
+    # actually joined (NULL: it never did, or the call is older than this field).
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     duration_seconds: Mapped[int | None] = mapped_column(Integer)
+    end_reason: Mapped[str | None] = mapped_column(String(30))
+    # How many finalized customer messages with real words. NULL = not known (older calls).
+    user_turn_count: Mapped[int | None] = mapped_column(Integer)
     language: Mapped[str | None] = mapped_column(String(2))
     call_purpose: Mapped[str | None] = mapped_column(String(300))
     summary: Mapped[str | None] = mapped_column(Text)
@@ -402,8 +446,164 @@ class CallRecord(Base):
         CheckConstraint(
             "ended_at IS NULL OR ended_at >= started_at", name="ends_after_start"
         ),
+        CheckConstraint(
+            "end_reason IS NULL OR " + _one_of("end_reason", END_REASONS),
+            name="end_reason_valid",
+        ),
+        CheckConstraint(
+            "user_turn_count IS NULL OR user_turn_count >= 0",
+            name="user_turn_count_not_negative",
+        ),
         Index("ix_call_records_started_at", "started_at"),
         Index("ix_call_records_status_started_at", "status", "started_at"),
         Index("ix_call_records_customer_id", "customer_id"),
         Index("ix_call_records_user_id", "user_id"),
     )
+
+
+# ---- human transfer (Phase 1: requests, presence and assignment) -----------------------------------------
+
+TRANSFER_STATUSES = (
+    "waiting",
+    "accepted",
+    "connecting",
+    "connected",
+    "completed",
+    "cancelled",
+    "timed_out",
+    "failed",
+    "unavailable",
+)
+# Statuses that hold a call (one active transfer per call) and, once assigned, an employee.
+ACTIVE_TRANSFER_STATUSES = ("waiting", "accepted", "connecting", "connected")
+ASSIGNED_TRANSFER_STATUSES = ("accepted", "connecting", "connected")
+AVAILABILITIES = ("available", "offline")
+
+_ACTIVE_SQL = "status IN ('waiting', 'accepted', 'connecting', 'connected')"
+_ASSIGNED_SQL = "status IN ('accepted', 'connecting', 'connected')"
+
+
+class EmployeePresence(Base):
+    """What an employee chose (availability) and when their browser last checked in. Whether they can
+    receive a call NOW is worked out from both, and from their active assignment (busy), by the
+    backend: never stored and never set by the browser."""
+
+    __tablename__ = "employee_presence"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True
+    )
+    availability: Mapped[str] = mapped_column(
+        String(10), default="offline", server_default="offline"
+    )
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(_one_of("availability", AVAILABILITIES), name="availability_valid"),
+    )
+
+
+class HumanTransferRequest(Base):
+    """A request to hand a live call to a team member. It references the existing call record and
+    never changes it. "accepted" means an employee took it, NOT that they are connected to the
+    customer's audio (connecting and connected belong to the next phase)."""
+
+    __tablename__ = "human_transfer_requests"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    # Lets the trusted agent repeat a request safely: the same logical request is one row.
+    idempotency_key: Mapped[uuid.UUID] = mapped_column(Uuid, unique=True)
+    call_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("call_records.id", ondelete="RESTRICT")
+    )
+    assigned_employee_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    reason: Mapped[str] = mapped_column(String(300))
+    # Short context for the employee, written by the agent. May be empty; never invented here.
+    handoff_summary: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(
+        String(20), default="waiting", server_default="waiting"
+    )
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The authoritative waiting deadline (the browser countdown is only a display).
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # An accepted request that is not connected by then is released (reused by the next phase).
+    connect_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    failure_reason: Mapped[str | None] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(_one_of("status", TRANSFER_STATUSES), name="status_valid"),
+        CheckConstraint(
+            f"NOT ({_ASSIGNED_SQL}) OR assigned_employee_id IS NOT NULL",
+            name="assigned_has_employee",
+        ),
+        CheckConstraint("expires_at > requested_at", name="expires_after_request"),
+        CheckConstraint("length(trim(reason)) >= 1", name="reason_not_blank"),
+        # The database itself refuses a second active transfer for a call, and a second active
+        # assignment for an employee, whatever the application does.
+        Index(
+            "uq_human_transfer_requests_active_call",
+            "call_id",
+            unique=True,
+            postgresql_where=text(_ACTIVE_SQL),
+            sqlite_where=text(_ACTIVE_SQL),
+        ),
+        Index(
+            "uq_human_transfer_requests_active_employee",
+            "assigned_employee_id",
+            unique=True,
+            postgresql_where=text(_ASSIGNED_SQL),
+            sqlite_where=text(_ASSIGNED_SQL),
+        ),
+        Index("ix_human_transfer_requests_status_expires_at", "status", "expires_at"),
+    )
+
+
+class HumanTransferDecline(Base):
+    """One employee declined one request. It hides the request from that employee only."""
+
+    __tablename__ = "human_transfer_declines"
+
+    transfer_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("human_transfer_requests.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="RESTRICT"), primary_key=True
+    )
+    declined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now()
+    )
+
+
+@event.listens_for(CallRecord, "before_insert")
+def _number_a_call_without_a_sequence(_mapper, connection, call: CallRecord) -> None:
+    """Fast unit tests run on SQLite, which has no sequences. Production (PostgreSQL) never
+    reaches the body: the sequence above hands out the number."""
+
+    if connection.dialect.name == "postgresql" or call.call_number is not None:
+        return
+    highest = connection.execute(
+        select(func.coalesce(func.max(CallRecord.call_number), 0))
+    ).scalar()
+    call.call_number = (highest or 0) + 1

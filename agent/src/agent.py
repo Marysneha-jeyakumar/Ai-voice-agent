@@ -29,6 +29,8 @@ from livekit.plugins import anthropic, azure, groq
 
 from call_tracking import create_tracker
 from contact_confirmation import ContactSession
+from language_channel import LanguageChannel
+from turn_diagnostics import attach as attach_turn_diagnostics
 
 # ============================================================
 # 1. ENVIRONMENT CONFIGURATION
@@ -50,25 +52,88 @@ for _noisy_logger in ("httpx", "httpcore"):
 # 2. MULTILINGUAL VOICE CONFIGURATION
 # ============================================================
 
+# One entry per language: the Azure voice AND the Groq Whisper recognition language move together
+# (see Assistant._apply_language). stt_prompt is a short VOCABULARY hint only (names and terms, never
+# a sentence or a command such as "book a demo"), because Whisper can repeat a prompt back on noise or
+# silence. For Tamil and Sinhala it holds only Latin brand terms, so it does not pull speech towards
+# English.
 LANGUAGES = {
     "en": {
         "name": "English",
         "tts_language": "en-IN",
         "voice": "en-IN-NeerjaNeural",
+        "stt_language": "en",
+        "stt_prompt": (
+            "TaskForce AI, demonstration, AI voice agent, appointment, "
+            "Google Meet, customer enquiries, calendar availability."
+        ),
     },
 
     "ta": {
         "name": "Tamil",
         "tts_language": "ta-LK",
         "voice": "ta-LK-SaranyaNeural",
+        "stt_language": "ta",
+        "stt_prompt": "TaskForce AI, Google Meet.",
     },
 
     "si": {
         "name": "Sinhala",
         "tts_language": "si-LK",
         "voice": "si-LK-ThiliniNeural",
+        "stt_language": "si",
+        "stt_prompt": "TaskForce AI, Google Meet.",
     },
 }
+
+
+# How the assistant reacts when the customer speaks over it (livekit-agents 1.8). These are
+# starting values, to be tuned only from the turn diagnostics (see turn_diagnostics.py):
+#   min_duration 0.4 s: a short "Yes" / "No" / "ten o'clock" can stop the assistant (was 0.7 s, which
+#     short words never reached). min_words stays 0: speech recognition only returns words AFTER the
+#     customer stops talking, so a word threshold would delay every interruption.
+#   false_interruption_timeout 3.0 s: after sound that stopped the assistant, the SDK waits this long
+#     (counted from the end of the sound) for words before it decides it was noise and resumes. It must
+#     exceed the endpointing delay (0.7 s) plus the Groq transcription time (was 2.0 s, which a slow
+#     transcript could miss, so the assistant resumed its old sentence over the customer).
+#   discard_audio_if_uninterruptible False: what the customer says during a protected write (a booking
+#     or saving details) is kept in the conversation instead of being thrown away.
+INTERRUPTION_OPTIONS = {
+    "min_duration": 0.4,
+    "resume_false_interruption": True,
+    "false_interruption_timeout": 3.0,
+    "discard_audio_if_uninterruptible": False,
+}
+
+
+# The first thing the caller hears, spoken directly by Azure TTS without asking Claude.
+GREETINGS = {
+    "en": "Hello! Welcome to TaskForce AI. How can I help you today?",
+    "ta": "வணக்கம்! TaskForce AI நிறுவனத்திற்கு உங்களை வரவேற்கிறோம். இன்று நான் உங்களுக்கு எப்படி உதவலாம்?",
+    "si": "ආයුබෝවන්! TaskForce AI වෙත ඔබව සාදරයෙන් පිළිගනිමු. අද මම ඔබට කෙසේ උදව් කළ හැකිද?",
+}
+
+
+def build_stt():
+    """Groq Whisper, recognising the conversation language (English unless the customer chose
+    another on the website) instead of guessing it for every utterance: guessing turned short English
+    speech such as "book a demo" into Malay words. The language later moves together with the Azure
+    voice (Assistant._apply_language)."""
+
+    return groq.STT(
+        model="whisper-large-v3-turbo",
+        language=LANGUAGES["en"]["stt_language"],
+        detect_language=False,
+        # A vocabulary hint only (see LANGUAGES).
+        prompt=LANGUAGES["en"]["stt_prompt"],
+    )
+
+
+async def play_greeting(session, language_code: str):
+    """Say the greeting once, in the current language. It is added to the chat context,
+    so Claude knows it has already greeted the caller."""
+
+    return await session.say(GREETINGS.get(language_code, GREETINGS["en"]))
 
 
 # ============================================================
@@ -651,16 +716,35 @@ def booking_guidance(status: int, body: dict) -> str:
         except (KeyError, ValueError, TypeError):
             return booking_unconfirmed()
 
-        invited = body.get("customer_invitation_status") == "sent"
+        invitation = body.get("customer_invitation_status")
         team = body.get("team_notification_status") == "sent"
+        confirmation_email = body.get("customer_email_status") == "sent"
+
+        if invitation == "sent":
+            invite_text = (
+                "Google Calendar accepted a request to send the invitation with the Google "
+                "Meet link to the customer's invitation email address. Say that an "
+                "invitation was requested, never that it arrived in their inbox, and "
+                "suggest checking the spam folder if it does not appear. The meeting "
+                "link is also shown on screen. "
+            )
+        elif invitation == "on_calendar":
+            invite_text = (
+                "The meeting is on the customer's own Google Calendar and no separate "
+                "email is sent. Do NOT say an email or invitation was sent. Say it is "
+                "in their Google Calendar and that the Meet link is shown on screen. "
+            )
+        else:
+            invite_text = "Do NOT say an invitation or email was sent. "
 
         return (
             f"BOOKED: the TaskForce AI demonstration is booked for {when}. "
+            + invite_text
             + (
-                "A Google Calendar invitation with the Google Meet link has been sent "
-                "to the customer's email address; you may say so. "
-                if invited
-                else "Do NOT say an invitation or email was sent. "
+                "A confirmation email with the details was also sent to the customer; "
+                "you may say so. "
+                if confirmation_email
+                else ""
             )
             + (
                 "The TaskForce AI team has been notified; you may say so. "
@@ -668,8 +752,8 @@ def booking_guidance(status: int, body: dict) -> str:
                 else "Do NOT say the team was notified. "
             )
             + "Do not read out the meeting link or any technical details. Tell the "
-            "customer, in their language, the exact date and time and that the "
-            "invitation is in their email. Then ask if there is anything else."
+            "customer, in their language, the exact date and time and where to find "
+            "the meeting details, as described above. Then ask if there is anything else."
         )
 
     logger.warning("Booking not completed: HTTP %s (%s)", status, error)
@@ -776,29 +860,56 @@ class Assistant(Agent):
                 2. Tamil
                 3. Sinhala
 
-                Start the conversation in English.
+                The conversation starts in the language the customer
+                chose on the website (English unless they chose
+                another). Speech recognition and your voice both use
+                that language, so what you read is a transcription in
+                that language.
 
                 Inform customers that English, Tamil and Sinhala
                 are available.
 
-                Identify the language of the customer's message.
+                Change the language only when the customer clearly
+                and intentionally asks for it, for example "please
+                switch to Tamil", "please continue in English" or
+                "can we speak in Sinhala?". Then use
+                switch_to_tamil, switch_to_sinhala or
+                switch_to_english. If the tool says the language was
+                NOT changed, tell the customer briefly and carry on in
+                the current language; never say it changed.
 
-                If the customer speaks Tamil, use switch_to_tamil.
-
-                If the customer speaks Sinhala, use switch_to_sinhala.
-
-                If the customer speaks English, use switch_to_english.
+                Never change the language, and never ask which
+                language they prefer, because of one unclear, unusual
+                or foreign-looking transcription.
 
                 Do not repeatedly invoke a language tool if the
                 conversation is already using that language.
 
-                Continue speaking in the selected language until
-                the customer changes language.
+                Continue speaking in the current language until
+                the customer asks to change it.
 
                 Use natural Sri Lankan Tamil and Sinhala.
 
-                If the language is unclear, politely ask the
-                customer which language they prefer.
+                =====================================
+                WHEN YOU DO NOT UNDERSTAND
+                =====================================
+
+                Speech recognition sometimes mishears short
+                phrases. If a transcription looks unclear, odd or
+                made of unrelated words, stay in the current
+                language and do not guess. If it suggests something
+                specific, ask a natural question, for example "Sorry,
+                did you mean you would like to book a
+                demonstration?", and treat only their answer as
+                the answer. If the meaning is genuinely unclear, politely
+                ask them to say it again. Never invent what the
+                customer wants. A guess is never a request or
+                a confirmation: only a clear yes to your direct
+                question counts, and the booking steps below are
+                unchanged. If you cannot understand them after a
+                couple of tries, mention once that they can also
+                change the language with the language buttons on
+                their screen.
 
                 =====================================
                 CONVERSATION STYLE
@@ -1010,7 +1121,16 @@ class Assistant(Agent):
                 5. When the customer picks a time, say the exact
                    weekday, date and time back and ask: shall I
                    confirm the booking? Choosing a time is NOT
-                   confirmation. Only a clear yes is.
+                   confirmation. Only a clear yes is. If the
+                   customer interrupts before the complete date and
+                   time have been communicated, repeat the necessary
+                   details and request explicit confirmation before
+                   booking. Short answers such as "yes", "no" or "ten
+                   o'clock" are normal replies and must be handled
+                   naturally, but a yes only counts when it clearly
+                   answers your confirmation question: never treat
+                   an unrelated acknowledgement, a half-heard word or
+                   background speech as confirmation.
                 6. Then call book_demo_appointment and report ONLY its
                    actual result. If the time was taken, offer other
                    times. If it failed, say so honestly and offer to
@@ -1079,6 +1199,8 @@ class Assistant(Agent):
 
         # Initial conversation language.
         self.current_language = "en"
+        self._language_lock = asyncio.Lock()
+        self.language_channel = LanguageChannel(self)
 
         # Lead capture bookkeeping, kept only in memory for this call.
         # Fingerprint (a hash, never the details) -> idempotency key. A retry of the
@@ -1101,63 +1223,132 @@ class Assistant(Agent):
     # 4. LANGUAGE SWITCHING LOGIC
     # ========================================================
 
-    async def _switch_language(
-        self,
-        language_code: str,
-    ) -> str:
+    @staticmethod
+    def _protect_write(context) -> None:
+        """Make the assistant's current turn uninterruptible while a write is in flight.
+
+        livekit-agents cancels a running tool when the customer interrupts the turn, which could
+        abandon a booking or a save half-way and lose its result. This marks the turn protected
+        (RunContext.disallow_interruptions), bounded by the request's own timeout. Reads, such as
+        searching knowledge or checking availability, stay interruptible. Safe to call without a
+        context (tests) or after the turn was already interrupted (nothing left to protect)."""
+
+        disallow = getattr(context, "disallow_interruptions", None)
+        if disallow is None:
+            return
+        try:
+            disallow()
+        except RuntimeError:
+            logger.info("The turn was interrupted before the write began")
+
+    async def _apply_language(self, language_code: str) -> tuple[bool, str]:
+        """Move speech recognition, the Azure voice and the conversation language together.
+
+        Returns (changed, detail). Either all three change, or none do: if the second update fails
+        the first is put back, and nothing is reported as changed. Takes effect from the next
+        customer utterance. Logs never contain customer information."""
 
         config = LANGUAGES[language_code]
 
-        # Avoid unnecessary updates.
-        if self.current_language == language_code:
+        async with self._language_lock:
+            if self.current_language == language_code:
+                return True, "already"
 
-            return (
-                f"The conversation is already in "
-                f"{config['name']}."
-            )
+            previous = LANGUAGES[self.current_language]
+            stt, tts = self.session.stt, self.session.tts
 
-        try:
+            if stt is None or tts is None:
+                logger.error("Language switch impossible: speech services are not available")
+                return False, "unavailable"
 
-            # Get the current session TTS provider.
-            tts = self.session.tts
+            try:
+                stt.update_options(
+                    language=config["stt_language"],
+                    prompt=config["stt_prompt"],
+                )
+            except Exception:
+                logger.exception("Language switch to %s failed: speech recognition not changed", config["name"])
+                return False, "failed"
 
-            if tts is None:
+            try:
+                tts.update_options(
+                    language=config["tts_language"],
+                    voice=config["voice"],
+                )
+            except Exception:
+                logger.exception("Language switch to %s failed: voice not changed", config["name"])
+                try:
+                    stt.update_options(
+                        language=previous["stt_language"],
+                        prompt=previous["stt_prompt"],
+                    )
+                except Exception:
+                    # Recognition and voice may now disagree: say so, so it can be recovered.
+                    logger.error("Language switch could not be undone: recognition and voice may differ")
+                    return False, "inconsistent"
+                return False, "failed"
 
-                return "Voice service is currently unavailable."
-
-            # Change Azure voice and language.
-            tts.update_options(
-                language=config["tts_language"],
-                voice=config["voice"],
-            )
-
-            # Update current language only after successful update.
             self.current_language = language_code
             if self.tracker:
                 self.tracker.set_language(language_code)
 
-            logger.info(
-                "Successfully switched language to %s",
-                config["name"],
-            )
+        logger.info("Switched recognition and voice to %s", config["name"])
+        await self.language_channel.notify(language_code)
+        return True, "changed"
 
+    async def _switch_language(
+        self,
+        language_code: str,
+    ) -> str:
+        """The switch_to_* tools: the customer asked for another language by voice."""
+
+        config = LANGUAGES[language_code]
+        changed, detail = await self._apply_language(language_code)
+
+        if changed and detail == "already":
+            return f"The conversation is already in {config['name']}."
+
+        if changed:
             return (
-                f"Language successfully changed to "
-                f"{config['name']}. Continue speaking in "
+                f"Language successfully changed to {config['name']}: speech recognition and "
+                f"the voice both use it from the customer's next words. Continue speaking in "
                 f"{config['name']}."
             )
 
-        except Exception:
-
-            logger.exception(
-                "Language switching failed: %s",
-                config["name"],
-            )
-
+        previous = LANGUAGES[self.current_language]["name"]
+        if detail == "inconsistent":
             return (
-                "Unable to change the voice at the moment. "
-                "Continue using the previous language."
+                "The language could NOT be changed and the voice settings may be out of step. "
+                f"Say briefly, in {previous}, that you are having trouble with the language "
+                "setting and suggest the customer chooses the language on the screen or "
+                "restarts the call. Do not say the language changed."
             )
+        return (
+            f"The language was NOT changed; the conversation stays in {previous}. Say briefly, "
+            f"in {previous}, that you could not change the language right now and carry on. "
+            "Do not say it changed."
+        )
+
+    async def change_language_from_screen(self, language_code: str) -> bool:
+        """The customer picked a language on the website during the call. Same atomic switch as
+        the tools; Claude is told so it speaks the new language from now on."""
+
+        if language_code not in LANGUAGES:
+            return False
+        changed, detail = await self._apply_language(language_code)
+        if changed and detail == "changed":
+            name = LANGUAGES[language_code]["name"]
+            try:
+                self.session.generate_reply(
+                    instructions=(
+                        f"The customer changed the conversation language to {name} on the "
+                        f"website. From now on speak {name}. In {name}, say one short friendly "
+                        f"sentence that you will continue in {name}, then wait for them."
+                    )
+                )
+            except Exception:
+                logger.warning("Could not announce the language change")
+        return changed
 
 
     # ========================================================
@@ -1298,6 +1489,10 @@ class Assistant(Agent):
             logger.error("Booking needs %s and %s", BACKEND_API_URL_VARIABLE, AGENT_API_KEY_VARIABLE)
             return not_booked("the booking system is not available right now. Apologise briefly.")
 
+        # The request below creates the event: an interruption must not cancel it half-way. What the
+        # customer says meanwhile is kept and answered after the real result is known.
+        self._protect_write(context)
+
         slot = (day.isoformat(), f"{hour:02d}:{minute:02d}")
         # The same date and time always carry the same key, so a retry cannot duplicate it.
         idempotency_key = self._booking_keys.setdefault(slot, uuid.uuid4())
@@ -1312,10 +1507,12 @@ class Assistant(Agent):
                 "selected_start": f"{slot[0]}T{slot[1]}:00",
                 "timezone": BUSINESS_TIMEZONE,
                 "idempotency_key": str(idempotency_key),
-                # Only set when the customer chose a different address on screen.
+                # Always the address the customer confirmed on screen (from this call's trusted state,
+                # never from Claude), so the invitation can never fall back to an older address stored
+                # on a reused customer record.
                 **(
-                    {"invitation_email": self.contact.confirmed.invitation_email}
-                    if self.contact.confirmed and self.contact.confirmed.invitation_email
+                    {"invitation_email": self.contact.confirmed.invitation_email or self.contact.confirmed.email}
+                    if self.contact.confirmed
                     else {}
                 ),
             },
@@ -1416,6 +1613,9 @@ class Assistant(Agent):
             phone_confirmed: True only if you read the phone number back digit by
                 digit (or in small groups) and the customer said it is correct.
         """
+
+        # Saving the customer is a write: it is never cancelled half-way by an interruption.
+        self._protect_write(context)
 
         return await self._capture_lead(
             full_name=full_name,
@@ -1569,7 +1769,7 @@ class Assistant(Agent):
         self,
         context: RunContext,
     ) -> str:
-        """Switch the assistant voice to English."""
+        """Switch speech recognition and the assistant voice to English. Only when the customer clearly asks for English."""
 
         return await self._switch_language("en")
 
@@ -1579,7 +1779,7 @@ class Assistant(Agent):
         self,
         context: RunContext,
     ) -> str:
-        """Switch the assistant voice to Sri Lankan Tamil."""
+        """Switch speech recognition and the assistant voice to Sri Lankan Tamil. Only when the customer clearly asks for Tamil."""
 
         return await self._switch_language("ta")
 
@@ -1589,7 +1789,7 @@ class Assistant(Agent):
         self,
         context: RunContext,
     ) -> str:
-        """Switch the assistant voice to Sri Lankan Sinhala."""
+        """Switch speech recognition and the assistant voice to Sri Lankan Sinhala. Only when the customer clearly asks for Sinhala."""
 
         return await self._switch_language("si")
 
@@ -1613,20 +1813,7 @@ async def my_agent(ctx: JobContext):
     # 7. GROQ - SPEECH TO TEXT
     # ========================================================
 
-    groq_stt = groq.STT(
-
-        model="whisper-large-v3-turbo",
-
-        # Enable automatic spoken-language detection.
-        detect_language=True,
-
-        # Help Whisper recognize company terminology.
-        prompt=(
-            "TaskForce AI, LiveKit, voice agents, "
-            "artificial intelligence, demonstrations, "
-            "developers, appointments."
-        ),
-    )
+    groq_stt = build_stt()
 
 
     # ========================================================
@@ -1646,8 +1833,12 @@ async def my_agent(ctx: JobContext):
     # 9. SILERO VOICE ACTIVITY DETECTION
     # ========================================================
 
+    # Slightly less eager than the defaults (0.5 / 0.05 s), so a fan, a key click or a
+    # distant voice is less likely to count as the customer speaking.
     silero_vad = inference.VAD(
         model="silero",
+        activation_threshold=0.6,
+        min_speech_duration=0.15,
     )
 
 
@@ -1671,6 +1862,16 @@ async def my_agent(ctx: JobContext):
 
             turn_detection="vad",
 
+            # Wait a little longer after silence before the turn ends (default 0.5 s),
+            # so a customer who pauses to think is not answered too early.
+            endpointing={
+                "min_delay": 0.7,
+            },
+
+            # In production mode (`start`) the interruption check is VAD-based. See
+            # INTERRUPTION_OPTIONS above for what each value does.
+            interruption=INTERRUPTION_OPTIONS,
+
             # Allow response generation while waiting
             # for the end of the user's turn.
             preemptive_generation={
@@ -1686,12 +1887,23 @@ async def my_agent(ctx: JobContext):
 
     assistant = Assistant()
 
+    # TEMPORARY: timing-only diagnostics for tuning interruptions (no conversation text is logged).
+    attach_turn_diagnostics(session, INTERRUPTION_OPTIONS)
+
     # Call history: one tracker per call. Its work never blocks the conversation.
     tracker = create_tracker(getattr(ctx.job, "id", None), ctx.room.name)
     assistant.tracker = tracker
     session.on("conversation_item_added", tracker.on_item)
     session.on("close", tracker.on_close)
     ctx.add_shutdown_callback(tracker.on_shutdown)
+
+    # The website's End call button sends this just before leaving, so the record can say the
+    # customer ended the call themselves.
+    def on_call_data(packet) -> None:
+        if getattr(packet, "topic", None) == "call.end":
+            tracker.user_ended_call()
+
+    ctx.room.on("data_received", on_call_data)
 
     await session.start(
 
@@ -1729,8 +1941,12 @@ async def my_agent(ctx: JobContext):
         assistant=assistant,
     )
 
+    # The website's language choice, applied to recognition AND voice before the greeting. If it
+    # cannot be applied the call stays consistently in English.
+    if assistant.contact.web:
+        assistant.language_channel.attach(room=ctx.room, participant=participant)
     chosen = attributes.get("language")
-    if chosen in ("ta", "si"):
+    if chosen in LANGUAGES:
         await assistant._switch_language(chosen)
 
 
@@ -1738,19 +1954,9 @@ async def my_agent(ctx: JobContext):
     # 13. INITIAL GREETING
     # ========================================================
 
-    await session.generate_reply(
-
-        instructions=(
-            "Greet the customer professionally in "
-            f"{LANGUAGES[assistant.current_language]['name']}. "
-            "Introduce yourself as the TaskForce AI voice "
-            "assistant. Mention that you support English, "
-            "Tamil and Sinhala. Say in one short sentence that a "
-            "brief summary of the call is kept for the team and the "
-            "caller can say if they prefer not. Ask how you can help "
-            "today."
-        )
-    )
+    # A fixed greeting goes straight to Azure TTS (no Claude request first). The voice
+    # was already switched above, so it is spoken in the language the caller chose.
+    await play_greeting(session, assistant.current_language)
 
 
 # ============================================================

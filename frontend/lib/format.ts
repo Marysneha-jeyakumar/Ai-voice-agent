@@ -38,6 +38,12 @@ export function formatDuration(seconds: number | null | undefined): string {
   return minutes > 0 ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
+/** True when the invitation went to a different address than the customer record's email. */
+export function invitationDiffers(customerEmail: string | null, invitationEmail: string | null): boolean {
+  if (!invitationEmail) return false;
+  return (customerEmail ?? "").trim().toLowerCase() !== invitationEmail.trim().toLowerCase();
+}
+
 export const LEAD_STATUS_LABELS: Record<string, string> = {
   pending: "Pending",
   approved: "Approved",
@@ -52,4 +58,63 @@ export const LANGUAGE_LABELS: Record<string, string> = { en: "English", ta: "Tam
 export function label(value: string | null | undefined): string {
   if (!value) return "-";
   return value.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+}
+
+// ---- call history ----------------------------------------------------------------------------------
+
+export const CALL_STATUS_LABELS: Record<string, string> = {
+  connecting: "Connecting",
+  in_progress: "In progress",
+  completed: "Completed",
+  disconnected: "Disconnected",
+  failed: "Failed",
+};
+
+export const CALL_OUTCOME_LABELS: Record<string, string> = {
+  no_conversation: "No conversation",
+  general_enquiry: "General enquiry",
+  service_interest: "Service interest",
+  demo_requested: "Demo requested",
+  demo_booked: "Demo booked",
+  follow_up_required: "Follow-up requested",
+  no_action: "No action",
+  unknown: "Unknown",
+};
+
+export const END_REASON_LABELS: Record<string, string> = {
+  user_ended: "Ended by the customer",
+  participant_disconnected: "Customer left the call",
+  network_error: "Network error",
+  connection_failed: "Voice session never connected",
+  agent_unavailable: "Assistant unavailable",
+  inactivity_timeout: "Inactivity timeout",
+  maximum_duration: "Maximum duration",
+  agent_error: "Assistant error",
+  unknown: "Unknown",
+};
+
+interface CallNames {
+  call_reference: string;
+  customer_name: string | null;
+  account_name: string | null;
+  account_email: string | null;
+}
+
+/** The person's name when one is known, otherwise "Anonymous". Never an invented name. */
+export function callerName(call: CallNames): string {
+  return call.customer_name ?? call.account_name ?? call.account_email ?? "Anonymous";
+}
+
+/** "Anonymous - CALL-000001" for an unidentified caller, the name and reference otherwise. */
+export function callTitle(call: CallNames): string {
+  return `${callerName(call)} - ${call.call_reference}`;
+}
+
+/** A dashboard date range (business timezone, inclusive) as the ISO times the call list API takes. */
+export function callDateRange(from: string | undefined, to: string | undefined): { started_from?: string; started_to?: string } {
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  return {
+    ...(from && day.test(from) ? { started_from: `${from}T00:00:00+05:30` } : {}),
+    ...(to && day.test(to) ? { started_to: `${to}T23:59:59+05:30` } : {}),
+  };
 }

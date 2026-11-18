@@ -93,5 +93,6 @@ def retry_notification(
         result=outcome.result,
         team_notification_status=appointment.team_notification_status,
         customer_invitation_status=appointment.customer_invitation_status,
-        invitation_needs_manual_review=appointment.customer_invitation_status != "sent",
+        invitation_needs_manual_review=appointment.customer_invitation_status
+        not in ("sent", "on_calendar"),
     )

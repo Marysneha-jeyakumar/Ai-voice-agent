@@ -64,7 +64,9 @@ test("every server action re-checks that the caller is an employee", () => {
   const source = text("app/employee/actions.ts");
   const actions = [...source.matchAll(/export async function (\w+)\([^)]*\)[^{]*\{\s*(await \w+\(\);)/g)];
 
-  assert.deepEqual(actions.map((a) => a[1]).sort(), ["retryNotification", "setMeetingStatus", "updateLead"]);
+  assert.deepEqual(actions.map((a) => a[1]).sort(), [
+    "acceptTransfer", "declineTransfer", "pollTransfers", "retryNotification", "sendHeartbeat", "setAvailability", "setMeetingStatus", "updateLead",
+  ]);
   for (const [, name, first] of actions) assert.equal(first, "await requireEmployee();", name);
 });
 
@@ -133,13 +135,38 @@ test("the navigation only links to pages that exist", () => {
   }
 });
 
-test("the employee dashboard is a single page with two sections and no Call History tab", () => {
+test("the employee dashboard is a single page with a Call History section (re-added by request)", () => {
   const page = text("app/employee/page.tsx");
 
-  for (const piece of ["LeadsSection", "AppointmentsSection", "Total customers", "Pending enquiries", "Confirmed demos", "Needs follow-up"]) {
+  for (const piece of ["LeadsSection", "AppointmentsSection", "CallsSection", "Total customers", "Pending enquiries", "Confirmed demos", "Needs follow-up"]) {
     assert.ok(page.includes(piece), piece);
   }
-  assert.equal(page.includes("CallsSection") || page.includes("Call History"), false);
+  assert.ok(text("components/employee/tabs.tsx").includes("Call History"));
+});
+
+test("the call history is read server-side for employees only, and never by a browser component", () => {
+  const data = text("lib/data.ts");
+  for (const name of ["getCalls", "getCall", "getCallStats"]) {
+    const start = data.indexOf(`export async function ${name}`);
+    assert.ok(start >= 0, name);
+    assert.match(data.slice(start, data.indexOf("\n}", start)), /await requireEmployee\(\)/, `${name} must need an employee`);
+  }
+  assert.equal(text("components/employee/calls-section.tsx").includes("use client"), false);
+  // Details open by the call's UUID, never by its sequential number.
+  assert.match(data, /getCall[\s\S]*uuid\(callId\)/);
+});
+
+test("the website records the call attempt itself, only after the checks, from the server session", () => {
+  const route = text("app/api/livekit/token/route.ts");
+  const limited = route.indexOf("rate_limited");
+  const recorded = route.indexOf("recordCallAttempt({");
+
+  assert.ok(limited >= 0 && recorded > limited, "a rate-limited request must leave no call record");
+  assert.match(route, /recordCallAttempt\(\{ room, language: parseLanguage\(language\), userId \}\)/);
+  assert.ok(route.indexOf("userId = session?.user?.id") >= 0, "the user id comes from the server session");
+  const backendSource = text("lib/backend.ts");
+  assert.match(backendSource, /status: "connecting"/);
+  assert.equal(/userId.*(request|body)/.test(route.slice(route.indexOf("const session"), limited)), false);
 });
 
 test("the confirmation and booking cards only run in the browser and use no secrets", () => {
@@ -166,4 +193,14 @@ test("only the server decides whether troubleshooting hints are shown; the brows
   }
   assert.equal(text("components/voice-assistant.tsx").includes("process.env"), false);
   assert.equal(text("lib/ringtone.ts").includes("process.env"), false);
+});
+
+test("there is no maximum call length (removed on purpose), and the assistant wait limit is separate", () => {
+  for (const path of [...sources, ".env.example"]) {
+    const source = path === ".env.example" ? readFileSync(path, "utf8") : text(path);
+    assert.equal(/MAX_CALL_SECONDS|maxSeconds/.test(source), false, path);
+  }
+  const panel = text("components/voice-assistant.tsx");
+  assert.equal(/maximum call length|left<\/p>/.test(panel), false);
+  assert.match(panel, /setWaited\(\(seconds\) => seconds \+ 1\)/); // the 25-second wait and the ringtone still have a clock
 });

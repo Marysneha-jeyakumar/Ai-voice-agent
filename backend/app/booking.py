@@ -166,6 +166,7 @@ def book_appointment(
         _complete(session, appointment, customer, lead, config, google_session)
 
     _notify_team(session, appointment, customer, lead)
+    _notify_customer(session, appointment, customer)
 
     return BookingResult(appointment=appointment, replayed=replayed, customer=customer)
 
@@ -341,24 +342,52 @@ def _complete(
 
         stage = "invitation"
         recipient = invitation_recipient(appointment, customer)
-        attendees = event.get("attendees") or []
-        if not any(
-            isinstance(a, dict) and (a.get("email") or "").lower() == recipient
-            for a in attendees
-        ):
+        organizer = ((event.get("organizer") or {}).get("email") or "").lower()
+        attendees = [a for a in (event.get("attendees") or []) if isinstance(a, dict)]
+        chosen = (appointment.invitation_email or "").lower()
+        profile_email = (customer.email or "").lower()
+
+        def known_wrong(guest: dict) -> bool:
+            """Only the customer's own profile address, and only when the customer confirmed a
+            different one for this meeting. Employees, the organizer and any other guest stay."""
+
+            email = (guest.get("email") or "").lower()
+            return bool(
+                chosen
+                and profile_email
+                and chosen != profile_email
+                and email == profile_email
+                and email != organizer
+                and not guest.get("organizer")
+            )
+
+        kept = [a for a in attendees if not known_wrong(a)]
+        present = {(a.get("email") or "").lower() for a in kept}
+        # Google sends no email to the owner of the calendar about their own event, so when the
+        # customer IS the owner the meeting is simply on their calendar.
+        owner_is_customer = bool(recipient and recipient == organizer)
+        added = (
+            []
+            if owner_is_customer or recipient in present
+            else [{"email": recipient, "displayName": customer.full_name}]
+        )
+        if added or len(kept) != len(attendees):
             gcal.patch_event(
                 event_id,
-                {
-                    "attendees": [
-                        *[a for a in attendees if isinstance(a, dict)],
-                        {"email": recipient, "displayName": customer.full_name},
-                    ]
-                },
+                {"attendees": [*kept, *added]},
                 send_updates="all",
                 **options,
             )
 
-        appointment.customer_invitation_status = "sent"
+        # "sent" means Google accepted the invitation request. It is not proof of inbox delivery.
+        appointment.customer_invitation_status = (
+            "on_calendar" if owner_is_customer else "sent"
+        )
+        if (
+            appointment.customer_email_status == "disabled"
+            and notifications.customer_email_enabled()
+        ):
+            appointment.customer_email_status = "pending"
         appointment.status = "confirmed"
         appointment.failure_reason = None
         session.commit()
@@ -603,3 +632,74 @@ def retry_team_notification(session: Session, appointment_id: uuid.UUID) -> Retr
         appointment,
         "sent" if appointment.team_notification_status == "sent" else "failed",
     )
+
+
+# ---- the direct confirmation email to the customer ---------------------------------------------------------------
+#
+# Tracked in customer_email_status, apart from the Calendar invitation and the team email. It only
+# runs when the feature is switched on with a verified sending domain, and only for appointments
+# confirmed AFTER that (older ones stay "disabled"). The same claim-then-send pattern as the team
+# email makes sure one appointment never gets two emails.
+
+
+def _notify_customer(
+    session: Session, appointment: Appointment, customer: Customer
+) -> None:
+    """Send the confirmation to the confirmed invitation address once. Never raises."""
+
+    if appointment.status != "confirmed" or not appointment.meet_url:
+        return
+    if not notifications.customer_email_enabled():
+        return
+
+    session.refresh(appointment)
+    state = appointment.customer_email_status
+    age = datetime.now(UTC) - as_utc(appointment.updated_at)
+    recipient = invitation_recipient(appointment, customer)
+
+    if state in ("disabled", "sent") or not recipient:
+        return
+    if state == "sending" and age < STALE_SENDING:
+        return
+    if state in ("failed", "sending") and age > IDEMPOTENCY_WINDOW:
+        return  # possibly delivered earlier: a person has to check
+
+    claimed = session.execute(
+        update(Appointment)
+        .where(
+            Appointment.id == appointment.id,
+            Appointment.customer_email_status == state,
+            Appointment.updated_at == appointment.updated_at,
+        )
+        .values(customer_email_status="sending")
+    )
+    session.commit()
+    if claimed.rowcount != 1:
+        session.refresh(appointment)
+        return
+
+    zone = ZoneInfo(appointment.timezone)
+    start = as_utc(appointment.start_at).astimezone(zone)
+    end = as_utc(appointment.end_at).astimezone(zone)
+    notice = notifications.CustomerNotice(
+        appointment_id=str(appointment.id),
+        customer_name=customer.full_name,
+        to_email=recipient,
+        date_text=f"{start:%A} {start.day} {start:%B %Y}",
+        time_text=f"{start:%H:%M} to {end:%H:%M} ({appointment.timezone})",
+        meet_url=appointment.meet_url or "",
+    )
+
+    try:
+        notifications.send_customer_confirmation(notice)
+        outcome = "sent"
+    except notifications.NotificationError:
+        outcome = "failed"
+    except Exception:
+        logger.error(
+            "The customer confirmation email failed unexpectedly", exc_info=True
+        )
+        outcome = "failed"
+
+    appointment.customer_email_status = outcome
+    session.commit()

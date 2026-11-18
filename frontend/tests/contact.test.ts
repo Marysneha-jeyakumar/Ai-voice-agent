@@ -5,6 +5,7 @@ import {
   bookingSummaryText,
   confirmPayload,
   initialChoice,
+  invitationNote,
   parseBookingPayload,
   parseShowPayload,
   parseSubmitReply,
@@ -126,6 +127,23 @@ test("the booking card shows what the backend reported, including a failed team 
   assert.equal(card.invitation_email, "john@company.com");
   assert.equal(card.meet_url, "https://meet.google.com/aaa-bbbb-ccc");
   assert.equal(card.signed_in, true);
+});
+
+test("the invitation note never claims inbox delivery or a separate email for the calendar owner", () => {
+  const sent = invitationNote(parseBookingPayload(booking())!);
+  assert.ok(sent.includes("john@company.com") && sent.includes("Spam"));
+  assert.ok(!/was sent|has been sent|arrived/.test(sent));
+
+  const owner = invitationNote(parseBookingPayload(booking({ customer_invitation_status: "on_calendar" }))!);
+  assert.ok(owner.includes("Google Calendar") && owner.includes("No separate email"));
+
+  const failed = invitationNote(parseBookingPayload(booking({ customer_invitation_status: "failed" }))!);
+  assert.ok(failed.includes("has not been sent") && failed.includes("Meet link"));
+});
+
+test("the confirmation email status defaults to disabled and is passed through", () => {
+  assert.equal(parseBookingPayload(booking())!.customer_email_status, "disabled");
+  assert.equal(parseBookingPayload(booking({ customer_email_status: "sent" }))!.customer_email_status, "sent");
 });
 
 test("a booking message without the essentials, or with an unsafe link, is not trusted", () => {

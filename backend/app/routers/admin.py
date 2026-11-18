@@ -128,8 +128,11 @@ class AppointmentItem(BaseModel):
     meet_url: str | None
     customer_invitation_status: str
     team_notification_status: str
+    customer_email_status: str
     meeting_status: str
     meeting_marked_at: datetime | None
+    # Where the Google invitation goes. Differs from `email` when the customer record holds another address.
+    invitation_email: str | None
 
 
 class AppointmentList(BaseModel):
@@ -211,8 +214,10 @@ def _appointment_item(
         meet_url=appointment.meet_url,
         customer_invitation_status=appointment.customer_invitation_status,
         team_notification_status=appointment.team_notification_status,
+        customer_email_status=appointment.customer_email_status,
         meeting_status=appointment.meeting_status,
         meeting_marked_at=appointment.meeting_marked_at,
+        invitation_email=(appointment.invitation_email or customer.email),
     )
 
 

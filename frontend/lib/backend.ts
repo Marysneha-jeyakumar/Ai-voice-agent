@@ -36,7 +36,7 @@ function config(): { url: string; key: string } {
 export async function backend<T>(
   method: "GET" | "POST" | "PATCH",
   path: string,
-  options: { query?: Record<string, string | number | boolean | undefined>; body?: unknown } = {},
+  options: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; timeoutMs?: number } = {},
 ): Promise<T> {
   const { url, key } = config();
   const query = new URLSearchParams();
@@ -51,7 +51,7 @@ export async function backend<T>(
       headers: { "X-Agent-API-Key": key, ...(options.body ? { "Content-Type": "application/json" } : {}) },
       body: options.body ? JSON.stringify(options.body) : undefined,
       cache: "no-store",
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
     });
   } catch {
     throw new BackendError(503, "unreachable", "The backend could not be reached.");
@@ -70,6 +70,29 @@ export async function backend<T>(
   }
 
   return data as T;
+}
+
+/**
+ * Records the call attempt the moment the website accepts it, before LiveKit connects. The room
+ * name is the call's stable id: the voice agent later starts the SAME record (it never creates a
+ * second one). The user id comes only from the signed-in server session, never from the browser.
+ * Never throws and never delays the call for long: if the backend is down the agent creates the
+ * record itself when it joins.
+ */
+export async function recordCallAttempt(call: { room: string; language: string; userId?: string }): Promise<void> {
+  try {
+    await backend("POST", "/api/calls/start", {
+      body: {
+        session_id: call.room,
+        status: "connecting",
+        language: call.language,
+        ...(call.userId && /^[0-9a-f-]{36}$/i.test(call.userId) ? { user_id: call.userId } : {}),
+      },
+      timeoutMs: 3_000,
+    });
+  } catch {
+    /* the call still goes ahead */
+  }
 }
 
 // ---- response shapes (what FastAPI returns) ----------------------------------------------
@@ -110,8 +133,10 @@ export interface AppointmentItem {
   meet_url: string | null;
   customer_invitation_status: string;
   team_notification_status: string;
+  customer_email_status: string;
   meeting_status: string;
   meeting_marked_at: string | null;
+  invitation_email: string | null;
 }
 
 export interface LeadDetail extends LeadItem {
@@ -133,6 +158,52 @@ export interface LeadDetail extends LeadItem {
     sentiment: string | null;
     outcome: string | null;
   } | null;
+}
+
+export interface CallItem {
+  id: string;
+  call_number: number;
+  call_reference: string;
+  caller_type: "guest" | "registered";
+  customer_id: string | null;
+  customer_name: string | null;
+  account_name: string | null;
+  account_email: string | null;
+  lead_id: string | null;
+  lead_status: string | null;
+  appointment_id: string | null;
+  appointment_start_at: string | null;
+  appointment_end_at: string | null;
+  appointment_timezone: string | null;
+  appointment_status: string | null;
+  meet_url: string | null;
+  started_at: string;
+  connected_at: string | null;
+  ended_at: string | null;
+  duration_seconds: number | null;
+  end_reason: string | null;
+  user_turn_count: number | null;
+  customer_spoke: boolean | null;
+  language: string | null;
+  call_purpose: string | null;
+  summary: string | null;
+  key_points: string[] | null;
+  interested_service: string | null;
+  sentiment: string | null;
+  outcome: string | null;
+  follow_up_required: boolean;
+  next_action: string | null;
+  status: string;
+  summary_status: string;
+}
+
+export interface CallStats {
+  total_calls: number;
+  connected_calls: number;
+  meaningful_conversations: number;
+  calls_without_conversation: number;
+  failed_connections: number;
+  demo_bookings: number;
 }
 
 export interface Stats {

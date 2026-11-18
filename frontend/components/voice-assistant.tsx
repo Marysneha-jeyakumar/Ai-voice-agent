@@ -9,19 +9,30 @@ import { BookingCard } from "@/components/booking-card";
 import { ContactConfirmation } from "@/components/contact-confirmation";
 import { Button, Card, ErrorMessage } from "@/components/ui";
 import { assistantJoined, assistantUnavailableMessage, createRingtone, shouldRing, waitExpired } from "@/lib/ringtone";
+import {
+  DEFAULT_LANGUAGE,
+  LANGUAGES,
+  LANGUAGE_CHANGED_METHOD,
+  LANGUAGE_SET_METHOD,
+  languageFailureText,
+  languageRequest,
+  parseLanguageChanged,
+  parseLanguageReply,
+  type LanguageCode,
+} from "@/lib/language";
 import { parseBookingPayload, parseShowPayload, parseSubmitReply, type BookingPayload, type FormErrors, type ShowPayload } from "@/lib/contact";
 
-const LANGUAGES = [
-  { code: "en", name: "English" },
-  { code: "ta", name: "தமிழ் (Tamil)" },
-  { code: "si", name: "සිංහල (Sinhala)" },
-] as const;
+// The browser's own (WebRTC) audio processing for the customer's microphone, set explicitly on the one
+// room that is created. livekit-client already defaults these to true; stating them keeps them on.
+// Echo cancellation also stops the assistant's own voice being heard as the customer speaking.
+const ROOM_OPTIONS = {
+  audioCaptureDefaults: { noiseSuppression: true, echoCancellation: true, autoGainControl: true },
+};
 
 type Phase = "idle" | "starting" | "live" | "ended";
 interface CallSession {
   token: string;
   serverUrl: string;
-  maxSeconds: number;
 }
 
 function micMessage(error: unknown): string {
@@ -33,7 +44,7 @@ function micMessage(error: unknown): string {
 }
 
 export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }: { signedIn?: boolean; showTechnicalHints?: boolean }) {
-  const [language, setLanguage] = useState<string>("en");
+  const [language, setLanguage] = useState<LanguageCode>(DEFAULT_LANGUAGE);
   const [phase, setPhase] = useState<Phase>("idle");
   const [error, setError] = useState<string | null>(null);
   const [session, setSession] = useState<CallSession | null>(null);
@@ -89,12 +100,13 @@ export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }:
           connect
           audio
           video={false}
+          options={ROOM_OPTIONS}
           onDisconnected={() => end()}
           onError={() => end("The connection was lost. You can start a new conversation.")}
           onMediaDeviceFailure={() => end("The microphone stopped working. Check it and start again.")}
         >
           <RoomAudioRenderer />
-          <CallPanel maxSeconds={session.maxSeconds} onEnd={end} showTechnicalHints={showTechnicalHints} onBooking={(b) => setBooking({ ...b, signed_in: signedIn || b.signed_in })} />
+          <CallPanel language={language} onLanguage={setLanguage} onEnd={end} showTechnicalHints={showTechnicalHints} onBooking={(b) => setBooking({ ...b, signed_in: signedIn || b.signed_in })} />
         </LiveKitRoom>
       ) : (
         <div className="grid gap-4">
@@ -104,11 +116,11 @@ export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }:
               {LANGUAGES.map((item) => (
                 <label key={item.code} className={`cursor-pointer rounded-lg border px-3 py-2 text-sm ${language === item.code ? "border-brand bg-brand text-white" : "border-slate-300 bg-white text-slate-800"}`}>
                   <input type="radio" name="language" value={item.code} checked={language === item.code} onChange={() => setLanguage(item.code)} className="sr-only" />
-                  {item.name}
+                  {item.name}{item.code === DEFAULT_LANGUAGE ? " (default)" : ""}
                 </label>
               ))}
             </div>
-            <p className="mt-2 text-xs text-slate-500">You can also just switch language while speaking.</p>
+            <p className="mt-2 text-xs text-slate-500">English is selected by default. The assistant listens and speaks in the language you choose. You can change it during the call with the language buttons, or ask the assistant to switch.</p>
           </fieldset>
           <div>
             <Button onClick={start} loading={phase === "starting"}>
@@ -124,18 +136,68 @@ export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }:
   );
 }
 
-function CallPanel({ maxSeconds, onEnd, onBooking, showTechnicalHints }: { maxSeconds: number; onEnd: (message?: string) => void; onBooking: (booking: BookingPayload) => void; showTechnicalHints: boolean }) {
+function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints }: { language: LanguageCode; onLanguage: (code: LanguageCode) => void; onEnd: (message?: string) => void; onBooking: (booking: BookingPayload) => void; showTechnicalHints: boolean }) {
   const room = useRoomContext();
   const connection = useConnectionState();
   const { state } = useVoiceAssistant();
   const { localParticipant, isMicrophoneEnabled } = useLocalParticipant();
   const captions = useTranscriptions();
-  const [remaining, setRemaining] = useState(maxSeconds);
+  // Seconds since the call connected. Only used to wait for the assistant to join.
+  const [waited, setWaited] = useState(0);
+
+  // Tell the assistant this hang-up was the customer's own choice (the call record then says
+  // "ended by the customer"). Best effort and bounded: closing a tab or losing the network cannot
+  // send it, and those are recorded as the participant leaving.
+  async function endCall() {
+    try {
+      await Promise.race([
+        room.localParticipant.publishData(new TextEncoder().encode("user_ended"), { reliable: true, topic: "call.end" }),
+        new Promise((resolve) => window.setTimeout(resolve, 500)),
+      ]);
+    } catch {
+      /* the call ends anyway */
+    }
+    onEnd();
+  }
+
   const [request, setRequest] = useState<(ShowPayload & { agent: string }) | null>(null);
   const bookingCallback = useRef(onBooking);
+  const languageCallback = useRef(onLanguage);
   useEffect(() => {
     bookingCallback.current = onBooking;
+    languageCallback.current = onLanguage;
   });
+
+  // The selector shows a language only after the assistant has confirmed it is really using it.
+  const [pendingLanguage, setPendingLanguage] = useState<LanguageCode | null>(null);
+  const [languageError, setLanguageError] = useState<string | null>(null);
+
+  async function chooseLanguage(code: LanguageCode) {
+    if (code === language || pendingLanguage) return;
+    const agent = [...room.remoteParticipants.values()].find((participant) => participant.kind === ParticipantKind.AGENT);
+    if (!agent) {
+      setLanguageError("The assistant has not joined yet. Try again in a moment.");
+      return;
+    }
+    setLanguageError(null);
+    setPendingLanguage(code);
+    try {
+      const reply = parseLanguageReply(
+        await room.localParticipant.performRpc({
+          destinationIdentity: agent.identity,
+          method: LANGUAGE_SET_METHOD,
+          payload: languageRequest(code),
+          responseTimeout: 10000,
+        }),
+      );
+      if (reply.language) languageCallback.current(reply.language); // what the assistant is really using
+      if (!reply.ok) setLanguageError(languageFailureText(reply.language));
+    } catch {
+      setLanguageError(languageFailureText(null));
+    } finally {
+      setPendingLanguage(null);
+    }
+  }
 
   // The assistant talks to this page over LiveKit RPC. Only the agent participant is listened to:
   // LiveKit sets callerIdentity, so another participant cannot pose as the assistant.
@@ -160,6 +222,12 @@ function CallPanel({ maxSeconds, onEnd, onBooking, showTechnicalHints }: { maxSe
       }
       return JSON.stringify({ ok: true });
     });
+    me.registerRpcMethod(LANGUAGE_CHANGED_METHOD, async (data) => {
+      const code = fromAgent(data.callerIdentity) ? parseLanguageChanged(data.payload) : null;
+      if (!code) return no;
+      languageCallback.current(code);
+      return JSON.stringify({ ok: true });
+    });
     me.registerRpcMethod("booking.show", async (data) => {
       const payload = fromAgent(data.callerIdentity) ? parseBookingPayload(data.payload) : null;
       if (!payload) return no;
@@ -168,7 +236,7 @@ function CallPanel({ maxSeconds, onEnd, onBooking, showTechnicalHints }: { maxSe
     });
 
     return () => {
-      for (const method of ["contact.show", "contact.close", "booking.show"]) me.unregisterRpcMethod(method);
+      for (const method of ["contact.show", "contact.close", "booking.show", LANGUAGE_CHANGED_METHOD]) me.unregisterRpcMethod(method);
     };
   }, [room]);
 
@@ -215,16 +283,11 @@ function CallPanel({ maxSeconds, onEnd, onBooking, showTechnicalHints }: { maxSe
   }, [room]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setRemaining((seconds) => seconds - 1), 1000);
+    const timer = window.setInterval(() => setWaited((seconds) => seconds + 1), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
-  useEffect(() => {
-    if (remaining <= 0) onEnd("The maximum call length was reached. You can start a new call.");
-  }, [remaining, onEnd]);
-
   // While the assistant has not joined yet: ring, and give up after 25 seconds with a clear message.
-  const waited = maxSeconds - remaining;
   const [ringOn, setRingOn] = useState(true);
   const ringing = shouldRing({ agentState: state, enabled: ringOn, waitedSeconds: waited });
 
@@ -255,7 +318,6 @@ function CallPanel({ maxSeconds, onEnd, onBooking, showTechnicalHints }: { maxSe
           <span className={`size-2.5 rounded-full ${connecting ? "bg-amber-500" : "bg-emerald-500"}`} aria-hidden />
           {label}
         </p>
-        <p className="text-sm tabular-nums text-slate-600">{Math.floor(Math.max(remaining, 0) / 60)}:{String(Math.max(remaining, 0) % 60).padStart(2, "0")} left</p>
       </div>
 
       <div aria-hidden className="flex h-16 items-center justify-center gap-1.5 rounded-lg bg-slate-50">
@@ -268,6 +330,25 @@ function CallPanel({ maxSeconds, onEnd, onBooking, showTechnicalHints }: { maxSe
         ))}
       </div>
 
+      <div>
+        <p className="mb-1.5 text-sm font-medium text-slate-700">Language</p>
+        <div role="group" aria-label="Conversation language" className="flex flex-wrap gap-2">
+          {LANGUAGES.map((item) => (
+            <button
+              key={item.code}
+              type="button"
+              onClick={() => void chooseLanguage(item.code)}
+              disabled={pendingLanguage !== null}
+              aria-pressed={language === item.code}
+              className={`rounded-lg border px-3 py-1.5 text-sm disabled:opacity-60 ${language === item.code ? "border-brand bg-brand text-white" : "border-slate-300 bg-white text-slate-800 hover:bg-slate-50"}`}
+            >
+              {pendingLanguage === item.code ? "Changing..." : item.name}
+            </button>
+          ))}
+        </div>
+        {languageError && <p role="alert" className="mt-1.5 text-sm text-amber-800">{languageError}</p>}
+      </div>
+
       {request && <ContactConfirmation key={request.confirmation_id} request={request} onConfirm={confirmContact} onCancel={() => void cancelContact()} />}
 
       <div className="flex flex-wrap gap-2">
@@ -275,7 +356,7 @@ function CallPanel({ maxSeconds, onEnd, onBooking, showTechnicalHints }: { maxSe
           {isMicrophoneEnabled ? <Mic className="size-4" aria-hidden /> : <MicOff className="size-4" aria-hidden />}
           {isMicrophoneEnabled ? "Mute" : "Unmute"}
         </Button>
-        <Button variant="danger" onClick={() => onEnd()}>
+        <Button variant="danger" onClick={() => void endCall()}>
           <PhoneOff className="size-4" aria-hidden /> End call
         </Button>
         {!assistantJoined(state) && (

@@ -7,7 +7,7 @@ import { MeetingControl } from "@/components/meeting-control";
 import { Button, Card, DefinitionList, EmptyState, ErrorMessage, Input, Pagination, Select, StatusBadge, Table, Td, Th } from "@/components/ui";
 import { BackendError, describeBackendError } from "@/lib/backend";
 import { PAGE_SIZE, getLead, getLeads } from "@/lib/data";
-import { LANGUAGE_LABELS, LEAD_STATUS_LABELS, formatDateTime, formatRange, label } from "@/lib/format";
+import { LANGUAGE_LABELS, LEAD_STATUS_LABELS, formatDateTime, formatRange, invitationDiffers, label } from "@/lib/format";
 
 export interface LeadParams {
   search: string;
@@ -134,7 +134,13 @@ async function LeadPanel({ leadId, closeHref }: { leadId: string; closeHref: str
                 <StatusBadge status={appointment.status} />
                 <span className="text-slate-500">Invitation:</span><StatusBadge status={appointment.customer_invitation_status} />
                 <span className="text-slate-500">Team email:</span><StatusBadge status={appointment.team_notification_status} />
+                {appointment.customer_email_status !== "disabled" && (
+                  <><span className="text-slate-500">Customer email:</span><StatusBadge status={appointment.customer_email_status} /></>
+                )}
               </p>
+              {invitationDiffers(lead.email, appointment.invitation_email) && (
+                <p className="text-xs text-amber-800">Customer email: {lead.email ?? "-"} / Invitation email: {appointment.invitation_email}</p>
+              )}
               {appointment.meet_url && <a className="inline-flex items-center gap-1 font-medium text-brand underline" href={appointment.meet_url} target="_blank" rel="noopener noreferrer"><Video className="size-4" aria-hidden /> Open Google Meet</a>}
               <div className="mt-1 border-t border-slate-100 pt-2">
                 <p className="mb-1 text-xs font-medium uppercase tracking-wide text-slate-500">Meeting held</p>

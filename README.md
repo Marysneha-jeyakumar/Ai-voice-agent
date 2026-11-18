@@ -566,6 +566,26 @@ Asia/Colombo, the Meet link, the booking status and the appointment reference.
 the send), `sent` (**Resend accepted the email for sending; this is not proof that it reached an inbox**,
 check the Resend dashboard if in doubt) and `failed` (not accepted, or no answer).
 
+**Customer invitation and confirmation email.** `customer_invitation_status`: `sent` = Google Calendar
+accepted the request to invite the customer (not proof of inbox delivery); `on_calendar` = the customer is
+the calendar organizer, so Google sends no separate email and the meeting is simply on their calendar;
+`pending`/`failed` = not sent. A retry replaces a known-wrong customer attendee with the confirmed invitation
+email and keeps employees and other guests; it never creates a second event or Meet link. Every booking also
+shows its reference, date/time, timezone, invitation email and Meet link (with Copy meeting link and Open
+Google Meet) in the on-screen booking card.
+
+A direct confirmation email to the customer is built but **off** (`customer_email_status = disabled`). It needs
+a sender on a domain verified in Resend; `onboarding@resend.dev` is refused. To enable it later, in
+`backend/.env`:
+
+```
+CUSTOMER_CONFIRMATION_EMAIL_ENABLED=true
+CUSTOMER_CONFIRMATION_FROM_EMAIL=TaskForce AI <bookings@your-verified-domain.com>
+```
+
+It reuses `RESEND_API_KEY`, is tracked separately (`disabled`/`pending`/`sending`/`sent`/`failed`), sends once
+per appointment, and a failure never cancels the booking. Only bookings made after enabling are emailed.
+
 To retry a failed (or never-sent) internal email:
 
 ```powershell
@@ -591,42 +611,60 @@ Every call gets a record in the `call_records` table, with a short structured su
 never stored.** The text is kept in the agent's memory during the call, used for one summary request,
 then dropped.
 
-**One-time setup:** `cd backend && uv run alembic upgrade head` (adds `call_records`).
+**One-time setup:** `cd backend && uv run alembic upgrade head` (adds `call_records`; migration 0008 adds call references, connection time and end reasons).
 
-**What happens in a call** (code in `agent/src/call_tracking.py`, hooked into the entrypoint):
+**What happens in a call** (agent code in `agent/src/call_tracking.py`, website code in `frontend/app/api/livekit/token/route.ts`):
 
-1. The call starts: the agent creates the record (`POST /api/calls/start`, idempotent on `session_id`
-   = `<room>:<job id>`), with status `in_progress`. Anonymous calls are normal: no customer or lead is
-   created just because someone called.
-2. Small checkpoints (`PATCH /api/calls/{id}`) are saved when the language changes, when
+1. **The website records the attempt.** When `POST /api/livekit/token` accepts a call (after the rate limit),
+   it creates the record (`POST /api/calls/start`, status `connecting`) with the LiveKit room name as the
+   stable `session_id` and, if someone is signed in, their `user_id` from the server session (never from the
+   browser). Rate-limited requests, dashboard visits and health checks create nothing. If the backend is
+   down the call still goes ahead and the agent creates the record when it joins.
+2. **The agent joins the same record.** Its own start (same `session_id` = the room name) moves it to
+   `in_progress` and notes `connected_at`; it never creates a second record, and a late start cannot reopen a
+   finished call. Anonymous calls are normal: no customer, lead or profile is created because someone called.
+3. Small checkpoints (`PATCH /api/calls/{id}`) are saved when the language changes, when
    `capture_customer_lead` saves a customer and lead, when `book_demo_appointment` returns a confirmed booking, and every
    10 messages. A booking counts only if the booking tool's own result says `BOOKED`, never because of what
    was said.
-3. When the session closes, the agent saves the end time, duration and status first
-   (`completed`; `disconnected` if the caller left; `failed` on an agent error), then makes **one** Claude request
-   for the summary (`call_purpose`, `summary`, `key_points`, `interested_service`, `sentiment`, `outcome`,
-   `follow_up_required`, `next_action`) and saves it. If that fails the record is kept with
-   `summary_status: failed`. Repeated close or shutdown callbacks share one finalisation.
-4. The backend refuses to let the summary contradict the database: a call linked to a confirmed appointment is
+4. When the session closes, the agent saves the end time, duration, status and **end reason** first
+   (`completed` / `user_ended` when the customer pressed End call; `disconnected` / `participant_disconnected` when
+   they left; `failed` / `agent_error` on an agent error). Then:
+   * **No meaningful customer speech** (nothing, noise, empty transcriptions; the greeting does not count):
+     outcome `no_conversation`, a fixed summary, `summary_status: skipped`, no customer or lead, **no Claude request**.
+   * Otherwise **one** Claude request for the summary (`call_purpose`, `summary`, `key_points`,
+     `interested_service`, `sentiment`, `outcome`, `follow_up_required`, `next_action`). If it fails the record
+     is kept with `summary_status: failed`. Repeated close or shutdown callbacks share one finalisation.
+5. The backend refuses to let the summary contradict the database: a call linked to a confirmed appointment is
    always `demo_booked`, and `demo_booked` is refused without one. A finished call's status and end time never
    change, and a completed summary is never overwritten.
+6. A call still `connecting` five minutes after it began never reached the assistant: the next time the history
+   is read it is closed as `failed` / `connection_failed` ("Voice session failed to connect"), with no end time
+   or duration invented.
 
-Status (the call's life), `summary_status` (`pending`, `completed`, `failed`, `skipped`) and `outcome`
-(`general_enquiry`, `demo_requested`, `demo_booked`, `follow_up_required`, `no_action`) are separate.
-`sentiment` is `unknown` unless clearly shown.
+**Call reference.** Every call has `call_number` from a PostgreSQL sequence (never COUNT or MAX + 1; gaps are fine,
+numbers are never reused or reset) shown as `CALL-000001`. It names the interaction, not the person. Existing calls
+were numbered once by migration 0008, oldest first. Anonymous calls show as "Anonymous - CALL-000001".
+
+Status (`connecting`, `in_progress`, `completed`, `disconnected`, `failed`), `end_reason`, `summary_status`
+(`pending`, `completed`, `failed`, `skipped`) and `outcome` (`no_conversation`, `general_enquiry`,
+`service_interest`, `demo_requested`, `demo_booked`, `follow_up_required`, `no_action`, `unknown`) are separate.
+`follow_up_required` is only true when the caller explicitly asked to be contacted. `sentiment` is `unknown` unless
+clearly shown.
 
 **Privacy.** The greeting says a short summary of the call is kept for the team. If the caller says they
 prefer not, the assistant calls `decline_call_summary`: the text is dropped, no summary is made
 (`summary_status: skipped`) and the call record keeps only its times, language and links.
 
-**API** (all four routes need the `X-Agent-API-Key` header, reads included. The key must never be sent to a
+**API** (all routes need the `X-Agent-API-Key` header, reads included. The key must never be sent to a
 browser: the future dashboard must call these from its server side).
 
 | Route | Purpose |
 |---|---|
 | `POST /api/calls/start` | create or fetch the record for a `session_id` (201 new, 200 existing) |
 | `PATCH /api/calls/{call_id}` | checkpoint, link records, finish, add the summary (links are validated and set once) |
-| `GET /api/calls` | newest first; filters `status`, `outcome`, `language`, `follow_up_required`, `started_from`, `started_to`; `limit` (1 to 100, default 25), `offset` |
+| `GET /api/calls` | every call, newest first; filters `status`, `outcome`, `language`, `follow_up_required`, `caller_type` (`guest` or `registered`), `search` (`CALL-000012`, `12` or part of a customer or account name), `started_from`, `started_to`; `limit` (1 to 100, default 25), `offset` |
+| `GET /api/calls/stats` | counts: call attempts, connected, meaningful conversations, without conversation, failed connections, demos booked |
 | `GET /api/calls/{call_id}` | one record |
 
 ```powershell
@@ -637,7 +675,7 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/calls?outcome=demo_booked&limit=10"
 **Limits.** A hard crash of the agent process (power loss, kill) cannot be finalised: the record stays
 `in_progress` with its last checkpoint and no summary. A summary that is still running when the job is cut off
 (LiveKit allows about 10 seconds at shutdown) stays `pending`. `disconnected` also covers a caller who simply
-hangs up after a normal ending, because LiveKit reports both the same way. Summaries are only as good as
+hangs up when the website's End call message could not be sent (a closed tab or lost network looks the same as a hang-up to LiveKit, so no finer reason such as `network_error` is guessed). `agent_unavailable` is also not told apart from other connection failures. A crashed agent leaves `in_progress` with no invented end time (there is no scheduler to sweep those). Summaries are only as good as
 the speech recognition (Sinhala is weak, see Known limitations). The summary text itself may contain what the
 caller said in short form; keep the dashboard private. There is no automatic clean-up of old records yet.
 
@@ -674,7 +712,7 @@ Create a **separate** Google OAuth client for the website (Google Cloud Console,
 `frontend/.env.example` lists every variable: `AUTH_SECRET` (`npx auth secret`), `AUTH_GOOGLE_ID`, `AUTH_GOOGLE_SECRET`,
 `EMPLOYEE_EMAILS` (comma-separated verified Google emails allowed into `/employee`), `BACKEND_API_URL`, `AGENT_API_KEY`
 (same value as the backend and agent), `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `LIVEKIT_AGENT_NAME`
-(`my-agent`), `MAX_CALL_SECONDS`, `GUEST_CALLS_PER_HOUR`, `USER_CALLS_PER_HOUR`. None is a `NEXT_PUBLIC_` variable.
+(`my-agent`), `GUEST_CALLS_PER_HOUR`, `USER_CALLS_PER_HOUR`. None is a `NEXT_PUBLIC_` variable.
 
 **Start everything** (three terminals)
 
@@ -746,11 +784,10 @@ backend and are shown as reported.
 
 **Calls from the website.** `POST /api/livekit/token` creates a separate room and participant for each call, signs a
 2-minute join token for that room only and dispatches the existing agent by name. The call ends when the customer
-presses End, closes or leaves the page, or after `MAX_CALL_SECONDS` (the page ends it; the server also deletes the room
-as a backstop). The chosen language is passed to the agent, which greets in it. Nothing is recorded.
+presses End, or closes or leaves the page. There is no maximum call length for now. The chosen language is passed to the agent, which greets in it. Nothing is recorded.
 
 **Limitations.**
-- The guest rate limit (and the room-deletion timer) live in one server process. With several instances (or serverless)
+- The guest rate limit lives in one server process. With several instances (or serverless)
   each counts on its own, so the real limit is higher; use a shared store such as Redis for a strict limit.
 - Employee access changes when `EMPLOYEE_EMAILS` changes (checked on every request); a signed-in session lasts 8 hours.
 - Sign-in, the microphone and a real call need a real browser and your own Google, LiveKit and provider keys: they were
@@ -838,6 +875,11 @@ English, Tamil and Sinhala scenarios is in [docs/testing.md](docs/testing.md).
   database (see "Looking at saved customer enquiries"), and the agent never promises a reply or a time.
 
 **Speech**
+- **Recognition follows the selected language (updated).** Groq Whisper no longer guesses the language of
+  every utterance (it turned short English such as "book a demo" into Malay words). It uses the conversation
+  language: English by default, or the one chosen on the website, and it moves together with the Azure voice
+  when the customer asks for another language by voice or uses the language buttons during the call. The
+  note below describes the earlier automatic-detection behaviour.
 - **Sinhala speech recognition is unreliable.** With the current automatic language detection, Groq
   Whisper writes Sinhala speech in Tamil script (checked with Azure's Sinhala voice; English and Tamil
   are fine). With a Sinhala language hint it works. The Step 2 speech settings were deliberately not
@@ -879,3 +921,26 @@ English, Tamil and Sinhala scenarios is in [docs/testing.md](docs/testing.md).
 - The local PostgreSQL is for development only. Use a managed PostgreSQL in production and run the
   migration as a deliberate step.
 - Planned, not built: Google Calendar and Gmail integrations.
+
+## Human transfer, phase 1 (foundation)
+
+Employees can mark themselves Available or Offline on the employee dashboard and receive incoming
+"customer wants a person" requests. **Phase 1 stops at acceptance**: there is no employee audio, no
+LiveKit token for employees and no AI tool that creates requests yet (phase 2).
+
+- **Tables** (migration 0009): `employee_presence`, `human_transfer_requests`, `human_transfer_declines`.
+  Partial unique indexes make the database refuse a second active transfer for a call and a second
+  active assignment for an employee. The call record is never changed by a transfer.
+- **Availability** is what the employee chose plus a recent heartbeat (10 s; offline after 30 s without
+  one). Busy is derived from an accepted request, never set by the browser.
+- **Lifecycle:** `waiting` (60 s) -> `accepted` (an unconnected acceptance is released after 60 s) or
+  `cancelled` / `timed_out` / `unavailable` / `failed`. `connecting`, `connected`, `completed` are reserved
+  for phase 2. Expiry is evaluated from stored deadlines whenever the transfer API is used (no scheduler).
+- **API** (all need `X-Agent-API-Key`, held only by the website server and the agent):
+  `PATCH /api/employees/availability`, `POST /api/employees/heartbeat`, `POST /api/transfers/request`
+  (agent), `GET /api/transfers/pending`, `GET /api/transfers/{id}`, `POST .../accept`, `.../decline`,
+  `.../cancel` (agent).
+- **Support hours:** `HUMAN_SUPPORT_DAYS` has no default, so human support is closed until you set it.
+  To test locally outside office hours, put this in your own `backend/.env` (development only):
+  `HUMAN_SUPPORT_DAYS=Mon,Tue,Wed,Thu,Fri,Sat,Sun`, `HUMAN_SUPPORT_START=00:00`, `HUMAN_SUPPORT_END=23:59`.
+- **Apply:** `cd backend && uv run alembic upgrade head`, then restart the backend.

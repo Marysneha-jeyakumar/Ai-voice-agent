@@ -102,6 +102,8 @@ class BookResponse(BaseModel):
     meet_url: str | None
     customer_invitation_status: str
     team_notification_status: str
+    # The separate confirmation email to the customer: disabled, pending, sending, sent or failed.
+    customer_email_status: str
     # The address the invitation was sent to.
     invitation_email: str | None
 
@@ -185,5 +187,6 @@ def book(
         meet_url=appointment.meet_url,
         customer_invitation_status=appointment.customer_invitation_status,
         team_notification_status=appointment.team_notification_status,
+        customer_email_status=appointment.customer_email_status,
         invitation_email=invitation_recipient(appointment, result.customer) or None,
     )

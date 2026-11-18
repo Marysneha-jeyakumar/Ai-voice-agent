@@ -859,14 +859,81 @@ async def test_the_chosen_invitation_email_and_confirmed_details_go_into_the_boo
     assert "email" not in sent  # the booking never carries a replacement login email
 
 
-async def test_a_guest_booking_sends_no_separate_invitation_email(backend):
+async def test_a_guest_booking_carries_the_exact_email_confirmed_on_screen(backend):
     call = await start_call()
     await confirm_as_guest(call)
+    await call.tool(
+        "capture_customer_lead", **SAVE
+    )  # Claude's own (wrong) email in SAVE is ignored
+
+    await call.tool("book_demo_appointment", **BOOK)
+
+    assert backend.bookings[0]["invitation_email"] == "john@example.com"
+    assert "wrong@example.com" not in json.dumps(backend.bookings[0])
+
+
+async def test_a_registered_customer_booking_carries_the_account_email_not_a_stale_record_email(
+    backend,
+):
+    call = await start_call(user_id=USER, stub=backend, profile=account())
+    await call.tool(
+        "confirm_contact_on_screen", use_account_email=True, phone="077 123 4567"
+    )
+    await call.answer(
+        email_choice="account",
+        full_name="John Smith",
+        phone="077 123 4567",
+        company_name="",
+    )
     await call.tool("capture_customer_lead", **SAVE)
 
     await call.tool("book_demo_appointment", **BOOK)
 
-    assert "invitation_email" not in backend.bookings[0]
+    # The booking names the confirmed address itself, so it can never fall back to whatever email an
+    # older customer record (matched by phone) happens to hold.
+    assert backend.bookings[0]["invitation_email"] == ACCOUNT_EMAIL
+
+
+async def test_a_speech_misrecognised_email_is_replaced_by_the_confirmed_account_email(
+    backend,
+):
+    call = await start_call(user_id=USER, stub=backend, profile=account())
+    await call.tool(
+        "confirm_contact_on_screen",
+        email="jjohn.smith@gmail.com",
+        use_account_email=True,
+    )  # as heard
+    assert (
+        call.shown()[0]["payload"]["prefill"]["email"] == ACCOUNT_EMAIL
+    )  # the exact account email, not the spoken one
+    await call.answer(
+        email_choice="account", full_name="John Smith", phone="", company_name=""
+    )
+    await call.tool(
+        "capture_customer_lead", **{**SAVE, "email": "jjohn.smith@gmail.com"}
+    )
+
+    await call.tool("book_demo_appointment", **BOOK)
+
+    assert (
+        backend.leads[0]["email"] == ACCOUNT_EMAIL
+        and backend.bookings[0]["invitation_email"] == ACCOUNT_EMAIL
+    )
+
+
+async def test_a_corrected_email_on_screen_is_the_one_booked(backend):
+    call = await start_call()
+    await call.tool(
+        "confirm_contact_on_screen", full_name="John Smith", email="jon@exmple.com"
+    )
+    await call.answer(
+        full_name="John Smith", email="john@example.com", phone="", company_name=""
+    )
+    await call.tool("capture_customer_lead", **SAVE)
+
+    await call.tool("book_demo_appointment", **BOOK)
+
+    assert backend.bookings[0]["invitation_email"] == "john@example.com"
 
 
 # ---- identity comes only from the signed token --------------------------------------------------------------------------------------------
@@ -947,6 +1014,7 @@ async def test_a_successful_booking_is_shown_on_screen_from_the_real_result(back
         "meet_url": BOOKED["meet_url"],
         "customer_invitation_status": "sent",
         "team_notification_status": "sent",
+        "customer_email_status": None,
         "signed_in": True,
     }
 

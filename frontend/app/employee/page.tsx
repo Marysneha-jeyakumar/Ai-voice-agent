@@ -1,3 +1,5 @@
+import { HumanSupport } from "@/components/employee/human-support";
+import { CallsSection } from "@/components/employee/calls-section";
 import { AppointmentsSection } from "@/components/employee/appointments-section";
 import { LeadsSection } from "@/components/employee/leads-section";
 import { Tabs, parseTab } from "@/components/employee/tabs";
@@ -9,7 +11,8 @@ export const metadata = { title: "Dashboard" };
 
 type Params = Record<string, string | undefined>;
 
-// The ONLY employee page: statistics on top, then one of three sections chosen with ?tab=.
+// The ONLY employee page: statistics on top, then one of three sections chosen with ?tab=
+// (customers, appointments, calls).
 // Details open inside the section (?lead= or ?call=), so refreshing keeps your place.
 export default async function Dashboard({ searchParams }: { searchParams: Promise<Params> }) {
   const params = await searchParams;
@@ -28,6 +31,7 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
   return (
     <>
       <PageHeader title="Dashboard" text="Live numbers from the TaskForce AI database." />
+      <HumanSupport />
       {stats ? (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <StatCard label="Total customers" value={stats.total_customers} />
@@ -43,6 +47,22 @@ export default async function Dashboard({ searchParams }: { searchParams: Promis
         <Tabs active={tab} />
         {tab === "customers" && <LeadsSection params={{ search: params.search ?? "", status: params.status ?? "", page, lead: params.lead }} />}
         {tab === "appointments" && <AppointmentsSection params={{ status: params.status ?? "", page }} />}
+        {tab === "calls" && (
+          <CallsSection
+            params={{
+              search: params.search,
+              status: params.status,
+              outcome: params.outcome,
+              caller_type: params.caller_type,
+              language: params.language,
+              follow_up: params.follow_up,
+              from: params.from,
+              to: params.to,
+              page,
+              call: params.call,
+            }}
+          />
+        )}
       </div>
     </>
   );

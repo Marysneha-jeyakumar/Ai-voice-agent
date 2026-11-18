@@ -136,7 +136,8 @@ async def test_a_confirmed_time_is_booked_with_the_saved_customer_and_lead(backe
         result.startswith("BOOKED")
         and "Tuesday 2026-11-17 from 2:00 PM to 2:30 PM" in result
     )
-    assert "invitation with the Google Meet link has been sent" in result
+    assert "accepted a request to send the invitation" in result
+    assert "never that it arrived in their inbox" in result
     assert "team has been notified" in result
     assert "meet.google.com" not in result  # the link is never read aloud
 
@@ -266,6 +267,27 @@ async def test_a_failed_invitation_or_team_email_is_never_claimed(backend):
     assert "has been sent" not in result and "has been notified" not in result
 
 
+async def test_a_calendar_owner_is_told_the_meeting_is_on_their_calendar(backend):
+    assistant = agent.Assistant()
+    await save_details(assistant)
+    backend.queue(201, {**BOOKED, "customer_invitation_status": "on_calendar"})
+
+    result = await book(assistant)
+
+    assert result.startswith("BOOKED")
+    assert "no separate email is sent" in result
+    assert "Do NOT say an email or invitation was sent" in result
+    assert "accepted a request" not in result
+
+
+async def test_a_sent_customer_confirmation_email_may_be_mentioned(backend):
+    assistant = agent.Assistant()
+    await save_details(assistant)
+    backend.queue(201, {**BOOKED, "customer_email_status": "sent"})
+
+    assert "confirmation email with the details was also sent" in await book(assistant)
+
+
 async def test_a_missing_email_tells_the_agent_to_collect_it(backend):
     assistant = agent.Assistant()
     await save_details(assistant, email=None)
@@ -378,3 +400,106 @@ def test_the_booking_tool_schema_is_valid_for_claude():
     }
     for tool_schema in tools:
         assert schema_problems(tool_schema["input_schema"], tool_schema["name"]) == []
+
+
+# ---- interruptions never cancel a write half-way ---------------------------------------------------
+
+
+class WriteContext:
+    """Stands in for livekit's RunContext: records whether the turn was made uninterruptible."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.calls = 0
+        self.error = error
+
+    def disallow_interruptions(self) -> None:
+        self.calls += 1
+        if self.error:
+            raise self.error
+
+
+async def book_with(context, assistant, confirmed=True):
+    return await tool(assistant, "book_demo_appointment")(
+        context,
+        requested_date="2026-11-17",
+        start_time="14:00",
+        customer_confirmed_booking=confirmed,
+    )
+
+
+async def test_the_booking_write_is_protected_and_still_confirms_explicitly(backend):
+    assistant = agent.Assistant()
+    await save_details(assistant)
+    context = WriteContext()
+
+    declined = await book_with(context, assistant, confirmed=False)
+    booked = await book_with(context, assistant)
+
+    assert declined.startswith("NOT BOOKED") and context.calls == 1  # protected only once it really writes
+    assert booked.startswith("BOOKED") and len(backend.bookings) == 1
+
+
+async def test_saving_the_customer_is_protected(backend):
+    assistant = agent.Assistant()
+    context = WriteContext()
+
+    result = await tool(assistant, "capture_customer_lead")(
+        context,
+        full_name="John Smith",
+        permission_to_save_and_share=True,
+        details_confirmed_by_customer=True,
+        email="john.smith@example.com",
+        phone="+94771234567",
+        phone_confirmed=True,
+        demo_requested=True,
+    )
+
+    assert context.calls == 1
+    assert result  # the existing result text is unchanged by the protection
+
+
+async def test_a_turn_interrupted_before_the_write_does_not_break_the_booking(backend):
+    assistant = agent.Assistant()
+    await save_details(assistant)
+
+    result = await book_with(WriteContext(error=RuntimeError("already interrupted")), assistant)
+
+    assert result.startswith("BOOKED") and len(backend.bookings) == 1
+
+
+async def test_a_retry_after_an_interrupted_attempt_reuses_the_idempotency_key(backend):
+    assistant = agent.Assistant()
+    await save_details(assistant)
+
+    await book_with(WriteContext(), assistant)
+    await book_with(WriteContext(), assistant)  # e.g. the model asks again after an interruption
+
+    keys = {sent["json"]["idempotency_key"] for sent in backend.bookings}
+    assert len(keys) == 1  # the backend therefore returns the same appointment, never a second one
+
+
+def test_only_the_two_writes_are_protected_and_reads_stay_interruptible():
+    import inspect
+
+    protected = {
+        name
+        for name in ("search_company_information", "check_demo_availability", "confirm_contact_on_screen",
+                     "capture_customer_lead", "book_demo_appointment", "decline_call_summary",
+                     "switch_to_english", "switch_to_tamil", "switch_to_sinhala")
+        if "_protect_write" in inspect.getsource(getattr(agent.Assistant, name))
+    }
+
+    assert protected == {"capture_customer_lead", "book_demo_appointment"}
+
+
+def test_a_missing_or_foreign_context_is_tolerated():
+    agent.Assistant._protect_write(None)
+    agent.Assistant._protect_write(object())
+
+
+def test_the_instructions_ask_for_a_repeat_and_a_clear_yes_after_an_interruption():
+    text = " ".join(agent.Assistant().instructions.split())
+
+    assert "interrupts before the complete date and time have been communicated" in text
+    assert "repeat the necessary details and request explicit confirmation before booking" in text
+    assert "never treat an unrelated acknowledgement" in text

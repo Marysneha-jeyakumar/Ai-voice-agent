@@ -121,6 +121,8 @@ export interface BookingPayload {
   meet_url: string | null;
   customer_invitation_status: string;
   team_notification_status: string;
+  /** Direct confirmation email: "disabled" until a verified sending domain is set up. */
+  customer_email_status: string;
   signed_in: boolean;
 }
 
@@ -150,6 +152,7 @@ export function parseBookingPayload(raw: string): BookingPayload | null {
     meet_url: meet,
     customer_invitation_status: text(body.customer_invitation_status) || "pending",
     team_notification_status: text(body.team_notification_status) || "pending",
+    customer_email_status: text(body.customer_email_status) || "disabled",
     signed_in: body.signed_in === true,
   };
 }
@@ -165,6 +168,23 @@ export function prettyDate(isoDate: string): string {
     : new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(date);
 }
 
+/**
+ * What the customer may be told about the invitation. "sent" means Google Calendar accepted the
+ * invitation request, never that it reached an inbox; "on_calendar" means the customer is the
+ * calendar owner, so Google sends no separate email.
+ */
+export function invitationNote(b: BookingPayload): string {
+  const to = b.invitation_email ?? "your email address";
+  switch (b.customer_invitation_status) {
+    case "sent":
+      return `Google Calendar was asked to send the invitation to ${to}. If it does not arrive, check your Spam folder and use the Meet link below.`;
+    case "on_calendar":
+      return "This meeting is on your Google Calendar. No separate email is sent for it. Use the Meet link below.";
+    default:
+      return "Your demonstration is booked, but the invitation has not been sent. Use the Meet link below and keep this reference.";
+  }
+}
+
 /** Plain text for the Copy button. */
 export function bookingSummaryText(b: BookingPayload): string {
   return [
@@ -174,7 +194,7 @@ export function bookingSummaryText(b: BookingPayload): string {
     `Time: ${b.start_time} to ${b.end_time} (${b.timezone})`,
     `Service: ${serviceName(b.interested_service)}`,
     `Status: ${b.booking_status}`,
-    `Invitation sent to: ${b.invitation_email ?? "-"}`,
+    `Invitation email: ${b.invitation_email ?? "-"}`,
     `Google Meet: ${b.meet_url ?? "-"}`,
   ].join("\n");
 }

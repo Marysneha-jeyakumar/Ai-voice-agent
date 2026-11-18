@@ -3,23 +3,27 @@ employee dashboard's server side. Every route needs the X-Agent-API-Key, reads i
 because call records describe customers. The key must never reach a browser.
 
 Rules the backend enforces itself, whatever the caller sends:
-  * session_id identifies a call: starting it twice returns the same record.
+  * session_id identifies a call (the LiveKit room name): starting it twice returns the same
+    record. The website creates it as "connecting" when it accepts the call; the agent's own
+    start moves that same record to "in_progress" and never creates a second one.
   * customer, lead and appointment links are validated, set once and never changed.
-  * Once a call is finished (status is not in_progress) its status, end time and
+  * Once a call is finished (completed, disconnected or failed) its status, end time and
     duration never change, and a completed summary is never overwritten, so repeated
-    "finalize" requests are harmless.
+    "finalize" requests are harmless. A call stuck in "connecting" is closed as failed when
+    the history is read (see expire_stale_connections); no end time is invented for it.
   * The outcome can never contradict the database: a call linked to a confirmed
     appointment is "demo_booked", and "demo_booked" is refused without one.
 """
 
 import logging
+import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -45,14 +49,28 @@ router = APIRouter(
 )
 
 Language = Literal["en", "ta", "si"]
-Status = Literal["in_progress", "completed", "disconnected", "failed"]
+Status = Literal["connecting", "in_progress", "completed", "disconnected", "failed"]
+EndReason = Literal[
+    "user_ended",
+    "participant_disconnected",
+    "network_error",
+    "connection_failed",
+    "agent_unavailable",
+    "inactivity_timeout",
+    "maximum_duration",
+    "agent_error",
+    "unknown",
+]
 SummaryStatus = Literal["pending", "completed", "failed", "skipped"]
 Outcome = Literal[
+    "no_conversation",
     "general_enquiry",
+    "service_interest",
     "demo_requested",
     "demo_booked",
     "follow_up_required",
     "no_action",
+    "unknown",
 ]
 Sentiment = Literal["positive", "neutral", "negative", "unknown"]
 Service = Literal[
@@ -65,6 +83,14 @@ Service = Literal[
     "not_sure",
 ]
 FINISHED = ("completed", "disconnected", "failed")
+# The website's join token lasts 2 minutes, so a call still "connecting" after this never joined.
+STALE_CONNECTING = timedelta(minutes=5)
+NEVER_CONNECTED_SUMMARY = "Voice session failed to connect. No conversation occurred."
+CALL_REFERENCE = re.compile(r"^(?:CALL-?)?0*(\d+)$", re.IGNORECASE)
+
+
+def call_reference(number: int) -> str:
+    return f"CALL-{number:06d}"
 
 
 def _utc(value: datetime) -> datetime:
@@ -79,6 +105,8 @@ class StartRequest(BaseModel):
     language: Language | None = None
     # The signed-in website user (taken from the server-signed LiveKit token).
     user_id: uuid.UUID | None = None
+    # The website creates the record as "connecting"; the voice agent starts it "in_progress".
+    status: Literal["connecting", "in_progress"] = "in_progress"
 
 
 class UpdateRequest(BaseModel):
@@ -93,6 +121,8 @@ class UpdateRequest(BaseModel):
     user_id: uuid.UUID | None = None
     status: Status | None = None
     ended_at: datetime | None = None
+    end_reason: EndReason | None = None
+    user_turn_count: int | None = Field(default=None, ge=0, le=10_000)
     call_purpose: str | None = Field(default=None, max_length=300)
     summary: str | None = Field(default=None, max_length=4000)
     key_points: list[Annotated[str, Field(max_length=300)]] | None = Field(
@@ -116,14 +146,34 @@ class CallOut(BaseModel):
 
     id: uuid.UUID
     session_id: str
+    call_number: int
+    # CALL-000001: the readable reference. It names the interaction, not a person.
+    call_reference: str = ""
     customer_id: uuid.UUID | None
     # For the dashboard only; filled in by the list and read routes.
     customer_name: str | None = None
+    # guest: nobody was signed in. registered: a signed-in website account made the call.
+    caller_type: str = "guest"
+    # The signed-in account (from the trusted token), shown only to employees. This is not a
+    # customer profile: a registered caller may have none.
+    account_name: str | None = None
+    account_email: str | None = None
     lead_id: uuid.UUID | None
+    lead_status: str | None = None
     appointment_id: uuid.UUID | None
+    appointment_start_at: datetime | None = None
+    appointment_end_at: datetime | None = None
+    appointment_timezone: str | None = None
+    appointment_status: str | None = None
+    meet_url: str | None = None
     started_at: datetime
+    connected_at: datetime | None = None
     ended_at: datetime | None
     duration_seconds: int | None
+    end_reason: str | None = None
+    user_turn_count: int | None = None
+    # None = not known (calls from before this was tracked).
+    customer_spoke: bool | None = None
     language: str | None
     call_purpose: str | None
     summary: str | None
@@ -138,7 +188,15 @@ class CallOut(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-    @field_validator("started_at", "ended_at", "created_at", "updated_at")
+    @field_validator(
+        "started_at",
+        "connected_at",
+        "ended_at",
+        "created_at",
+        "updated_at",
+        "appointment_start_at",
+        "appointment_end_at",
+    )
     @classmethod
     def aware(cls, value: datetime | None) -> datetime | None:
         return None if value is None else _utc(value)
@@ -166,20 +224,27 @@ def start_call(
     response: Response,
     session: Annotated[Session, Depends(get_session)],
 ) -> CallResponse:
-    """Create the record for a call, or return the one that already exists (200)."""
+    """Create the record for a call, or return the one that already exists (200).
+
+    Starting "in_progress" (the voice agent joined) on a record that is still "connecting"
+    moves that same record forward and notes the connection time. Nothing else ever moves a
+    call backwards, so a late or repeated start cannot undo a finished call."""
 
     call = session.scalar(
         select(CallRecord).where(CallRecord.session_id == body.session_id)
     )
     if call is None:
+        if body.user_id and session.get(User, body.user_id) is None:
+            raise _bad("user_id", "That user was not found.")
+        now = datetime.now(UTC)
         call = CallRecord(
             session_id=body.session_id,
-            started_at=_utc(body.started_at) if body.started_at else datetime.now(UTC),
+            started_at=_utc(body.started_at) if body.started_at else now,
+            connected_at=now if body.status == "in_progress" else None,
+            status=body.status,
             language=body.language,
             user_id=body.user_id,
         )
-        if body.user_id and session.get(User, body.user_id) is None:
-            raise _bad("user_id", "That user was not found.")
         session.add(call)
         try:
             session.commit()
@@ -191,32 +256,102 @@ def start_call(
             if call is None:
                 raise ApiError(503, "busy", "Please try again.") from None
             response.status_code = 200
+            _connect_if_waiting(session, call, body)
     else:
         response.status_code = 200
+        _connect_if_waiting(session, call, body)
 
     return CallResponse(call=_out(session, [call])[0])
+
+
+def _connect_if_waiting(session: Session, call: CallRecord, body: StartRequest) -> None:
+    """The agent joined a call the website had accepted: connecting -> in_progress, once."""
+
+    if body.status == "in_progress" and call.status == "connecting":
+        call.status = "in_progress"
+        call.connected_at = datetime.now(UTC)
+        if body.language and call.language is None:
+            call.language = body.language
+        session.commit()
 
 
 # ---- update ----------------------------------------------------------------------------------
 
 
 def _out(session: Session, calls: list[CallRecord]) -> list[CallOut]:
-    ids = {c.customer_id for c in calls if c.customer_id}
-    names = (
-        dict(
-            session.execute(
-                select(Customer.id, Customer.full_name).where(Customer.id.in_(ids))
-            ).all()
-        )
-        if ids
-        else {}
+    """The API shape. Related records are looked up in bulk and are all optional, so a call with
+    no customer, lead, appointment or account (an anonymous or failed call) is returned as is."""
+
+    def lookup(model, ids, *columns):
+        ids = {i for i in ids if i}
+        if not ids:
+            return {}
+        rows = session.execute(select(model.id, *columns).where(model.id.in_(ids))).all()
+        return {row[0]: row[1:] for row in rows}
+
+    customers = lookup(Customer, (c.customer_id for c in calls), Customer.full_name)
+    users = lookup(User, (c.user_id for c in calls), User.name, User.email)
+    leads = lookup(Lead, (c.lead_id for c in calls), Lead.status)
+    appointments = lookup(
+        Appointment,
+        (c.appointment_id for c in calls),
+        Appointment.start_at,
+        Appointment.end_at,
+        Appointment.timezone,
+        Appointment.status,
+        Appointment.meet_url,
     )
+
     outputs = []
     for call in calls:
         item = CallOut.model_validate(call)
-        item.customer_name = names.get(call.customer_id)
+        item.call_reference = call_reference(call.call_number)
+        item.caller_type = "registered" if call.user_id else "guest"
+        item.customer_spoke = (
+            None if call.user_turn_count is None else call.user_turn_count > 0
+        )
+        if call.customer_id in customers:
+            item.customer_name = customers[call.customer_id][0]
+        if call.user_id in users:
+            item.account_name, item.account_email = users[call.user_id]
+        if call.lead_id in leads:
+            item.lead_status = leads[call.lead_id][0]
+        if call.appointment_id in appointments:
+            (
+                item.appointment_start_at,
+                item.appointment_end_at,
+                item.appointment_timezone,
+                item.appointment_status,
+                item.meet_url,
+            ) = appointments[call.appointment_id]
         outputs.append(item)
     return outputs
+
+
+def expire_stale_connections(session: Session) -> None:
+    """A call the website accepted that never reached the voice agent within the join window
+    is closed as failed, so "connecting" never lingers. This runs when the history is read
+    (no background worker). No end time or duration is invented: nobody was ever connected."""
+
+    cutoff = datetime.now(UTC) - STALE_CONNECTING
+    result = session.execute(
+        update(CallRecord)
+        .where(CallRecord.status == "connecting", CallRecord.started_at < cutoff)
+        .values(
+            status="failed",
+            end_reason="connection_failed",
+            outcome="unknown",
+            summary=NEVER_CONNECTED_SUMMARY,
+            summary_status="skipped",
+            follow_up_required=False,
+            updated_at=datetime.now(UTC),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount:
+        session.commit()
+    else:
+        session.rollback()
 
 
 def _load(session: Session, call_id: uuid.UUID) -> CallRecord:
@@ -324,12 +459,23 @@ def update_call(
 
     finished_before = call.status in FINISHED
     new_status = data.get("status")
-    if new_status and new_status != "in_progress" and not finished_before:
+    # Only a finishing status is accepted here. "connecting" and "in_progress" are set by
+    # /start, so a stale callback can never move a call backwards.
+    if new_status in FINISHED and not finished_before:
         ended = _utc(data["ended_at"]) if "ended_at" in data else datetime.now(UTC)
         started = _utc(call.started_at)
         call.ended_at = max(ended, started)
-        call.duration_seconds = int((call.ended_at - started).total_seconds())
+        # Time spent actually connected when known, otherwise since the call began.
+        began = _utc(call.connected_at) if call.connected_at else started
+        if not started <= began <= call.ended_at:
+            began = started
+        call.duration_seconds = int((call.ended_at - began).total_seconds())
         call.status = new_status
+        if data.get("end_reason"):
+            call.end_reason = data["end_reason"]
+    if not finished_before or call.user_turn_count is None:
+        if "user_turn_count" in data:
+            call.user_turn_count = data["user_turn_count"]
 
     summary_fields = (
         "call_purpose", "summary", "key_points", "interested_service",
@@ -358,6 +504,11 @@ def update_call(
 # ---- read ------------------------------------------------------------------------------------
 
 
+def _like(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+    return f"%{escaped}%"
+
+
 @router.get("", response_model=CallListResponse)
 def list_calls(
     session: Annotated[Session, Depends(get_session)],
@@ -365,12 +516,19 @@ def list_calls(
     outcome: Outcome | None = None,
     language: Language | None = None,
     follow_up_required: bool | None = None,
+    caller_type: Literal["guest", "registered"] | None = None,
+    # A call reference (CALL-000012 or 12) or part of a customer or account name.
+    search: Annotated[str | None, Query(max_length=100)] = None,
     started_from: datetime | None = None,
     started_to: datetime | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
     offset: Annotated[int, Query(ge=0, le=100_000)] = 0,
 ) -> CallListResponse:
-    """Newest first. started_from / started_to are ISO times (no offset means UTC)."""
+    """Every call, newest first, whether or not it has a customer, lead, appointment or
+    account (nothing is joined in a way that could drop an anonymous or failed call).
+    started_from / started_to are ISO times (no offset means UTC)."""
+
+    expire_stale_connections(session)
 
     query = select(CallRecord)
     for column, value in (
@@ -381,10 +539,35 @@ def list_calls(
     ):
         if value is not None:
             query = query.where(column == value)
+    if caller_type == "guest":
+        query = query.where(CallRecord.user_id.is_(None))
+    elif caller_type == "registered":
+        query = query.where(CallRecord.user_id.is_not(None))
     if started_from is not None:
         query = query.where(CallRecord.started_at >= _utc(started_from))
     if started_to is not None:
         query = query.where(CallRecord.started_at <= _utc(started_to))
+
+    term = (search or "").strip()
+    if term:
+        like = _like(term)
+        matches = [
+            CallRecord.customer_id.in_(
+                select(Customer.id).where(Customer.full_name.ilike(like, escape="\\"))
+            ),
+            CallRecord.user_id.in_(
+                select(User.id).where(
+                    or_(
+                        User.name.ilike(like, escape="\\"),
+                        User.email.ilike(like, escape="\\"),
+                    )
+                )
+            ),
+        ]
+        reference = CALL_REFERENCE.match(term)
+        if reference:
+            matches.append(CallRecord.call_number == int(reference.group(1)))
+        query = query.where(or_(*matches))
 
     total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
     rows = session.scalars(
@@ -398,6 +581,45 @@ def list_calls(
         limit=limit,
         offset=offset,
         items=_out(session, list(rows)),
+    )
+
+
+class CallStats(BaseModel):
+    success: bool = True
+    total_calls: int
+    connected_calls: int
+    meaningful_conversations: int
+    calls_without_conversation: int
+    failed_connections: int
+    demo_bookings: int
+
+
+@router.get("/stats", response_model=CallStats)
+def call_stats(session: Annotated[Session, Depends(get_session)]) -> CallStats:
+    """Simple counts over every call, from the database (declared before /{call_id})."""
+
+    expire_stale_connections(session)
+
+    row = session.execute(
+        select(
+            func.count(),
+            func.count().filter(CallRecord.connected_at.is_not(None)),
+            func.count().filter(CallRecord.user_turn_count > 0),
+            func.count().filter(CallRecord.outcome == "no_conversation"),
+            func.count().filter(
+                CallRecord.status == "failed", CallRecord.connected_at.is_(None)
+            ),
+            func.count().filter(CallRecord.outcome == "demo_booked"),
+        )
+    ).one()
+
+    return CallStats(
+        total_calls=row[0],
+        connected_calls=row[1],
+        meaningful_conversations=row[2],
+        calls_without_conversation=row[3],
+        failed_connections=row[4],
+        demo_bookings=row[5],
     )
 
 
