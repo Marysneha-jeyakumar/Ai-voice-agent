@@ -27,6 +27,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import transfers
 from app.db.models import (
     Appointment,
     CallRecord,
@@ -443,6 +444,11 @@ def update_call(
     data = body.model_dump(exclude_unset=True, exclude_none=False)
     data = {k: v for k, v in data.items() if v is not None}
 
+    # A finishing update first locks the call's transfers in progress (before any change to the call, so
+    # the lock order is transfer then call), which settles it against a team member becoming connected.
+    finishing = data.get("status") in FINISHED
+    active_transfers = transfers.lock_active_transfers(session, call.id) if finishing else []
+
     if "language" in data and call.status == "in_progress":
         call.language = data["language"]
 
@@ -459,6 +465,13 @@ def update_call(
 
     finished_before = call.status in FINISHED
     new_status = data.get("status")
+    # While a team member is connected the call goes on, so a finishing status from the AI side (its
+    # session closing after the handoff) is ignored. The human conversation ends the call itself.
+    if new_status in FINISHED and not finished_before and any(t.status == "connected" for t in active_transfers):
+        data.pop("status", None)
+        new_status = None
+    elif new_status in FINISHED and not finished_before:
+        transfers.close_for_call(session, call.id)  # a request still waiting can no longer happen
     # Only a finishing status is accepted here. "connecting" and "in_progress" are set by
     # /start, so a stale callback can never move a call backwards.
     if new_status in FINISHED and not finished_before:
@@ -498,6 +511,8 @@ def update_call(
     call.outcome = _outcome_from_facts(session, call, wanted)
 
     session.commit()
+    if finishing and not finished_before:
+        transfers.transfer_cleanup.reconcile(session, force=True)  # a request cancelled above: free the employee
     return CallResponse(call=_out(session, [call])[0])
 
 

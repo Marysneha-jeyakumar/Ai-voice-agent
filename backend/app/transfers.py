@@ -24,6 +24,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import transfer_cleanup
 from app.availability import WEEKDAYS
 from app.config import settings
 from app.db.models import (
@@ -197,16 +198,101 @@ def sweep(session: Session, now: datetime) -> None:
     stale = session.execute(
         update(HumanTransferRequest)
         .where(
-            HumanTransferRequest.status == "accepted",
+            HumanTransferRequest.status.in_(["accepted", "connecting"]),
             HumanTransferRequest.connect_deadline_at <= now,
         )
         .values(status="failed", ended_at=now, failure_reason="not_connected_in_time", updated_at=now)
         .execution_options(synchronize_session=False)
     )
-    if waiting.rowcount or stale.rowcount:
+    lost = _close_lost_human_calls(session, now)
+    if waiting.rowcount or stale.rowcount or lost:
         session.commit()
     else:
         session.rollback()
+    # LiveKit must agree with the database: anything closed above (or earlier and not cleaned yet) is
+    # finished here. Throttled, never raises, and a no-op until the backend has LiveKit credentials.
+    transfer_cleanup.reconcile(session, now, force=bool(waiting.rowcount or stale.rowcount or lost))
+
+
+# The human conversation has no deadline, so its recovery is the employee's heartbeat: a connected
+# transfer whose employee has been silent this long is closed and the call is finished. The sweep
+# runs when the transfer API is used, so cleanup can be later than this (it is not a scheduler).
+HUMAN_CALL_SILENCE = timedelta(seconds=60)
+
+
+def _finish_call(session: Session, call_id: uuid.UUID, status: str, end_reason: str, now: datetime) -> None:
+    """End the original call record once (the human conversation is over). Idempotent: a call that
+    is already finished is left alone."""
+
+    call = session.get(CallRecord, call_id)
+    if call is None or call.status in ("completed", "disconnected", "failed"):
+        return
+    started = _utc(call.started_at)
+    began = _utc(call.connected_at) if call.connected_at else started
+    if not started <= began <= now:
+        began = started
+    call.ended_at = max(now, started)
+    call.duration_seconds = int((call.ended_at - began).total_seconds())
+    call.status = status
+    call.end_reason = end_reason
+
+
+def _close_lost_human_calls(session: Session, now: datetime) -> int:
+    """Connected transfers whose employee went silent. The rows are locked with SKIP LOCKED: one that a
+    request is finishing right now is left to that request, so this can never overwrite a transfer that was
+    just completed. Lock order everywhere is transfer row, then call row."""
+
+    cutoff = now - HUMAN_CALL_SILENCE
+    rows = session.execute(
+        select(HumanTransferRequest, EmployeePresence.last_seen_at)
+        .outerjoin(EmployeePresence, EmployeePresence.user_id == HumanTransferRequest.assigned_employee_id)
+        .where(HumanTransferRequest.status == "connected")
+        .with_for_update(of=HumanTransferRequest, skip_locked=True)
+    ).all()
+    closed = 0
+    for transfer, last_seen in rows:
+        if transfer.status != "connected":
+            continue
+        if last_seen is None or _utc(last_seen) < cutoff:
+            transfer.status, transfer.ended_at, transfer.failure_reason = "failed", now, "employee_lost"
+            _finish_call(session, transfer.call_id, "disconnected", "unknown", now)
+            closed += 1
+    return closed
+
+
+def close_for_call(session: Session, call_id: uuid.UUID, now: datetime | None = None) -> None:
+    """The call itself ended: a request still waiting or being connected can no longer happen.
+    (A connected human conversation is finished by complete(), never from here.) The caller commits."""
+
+    now = now or utcnow()
+    session.execute(
+        update(HumanTransferRequest)
+        .where(
+            HumanTransferRequest.call_id == call_id,
+            HumanTransferRequest.status.in_(["waiting", "accepted", "connecting"]),
+        )
+        .values(status="cancelled", ended_at=now, failure_reason="call_ended", updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+
+
+def lock_active_transfers(session: Session, call_id: uuid.UUID) -> list[HumanTransferRequest]:
+    """Lock every transfer of this call that is in progress, so a finishing update from the AI side is
+    decided one way or the other against `mark_connected` (it waits for the lock). All of them are locked,
+    not only connected ones: a transfer that is "connecting" right now may be becoming "connected". Take
+    this BEFORE anything on the call row is changed, so the lock order stays transfer, then call."""
+
+    return list(
+        session.scalars(
+            select(HumanTransferRequest)
+            .where(
+                HumanTransferRequest.call_id == call_id,
+                HumanTransferRequest.status.in_(["waiting", *ASSIGNED]),
+            )
+            .order_by(HumanTransferRequest.id)
+            .with_for_update()
+        )
+    )
 
 
 # ---- requesting -------------------------------------------------------------------------------------------
@@ -589,10 +675,118 @@ def cancel(session: Session, transfer_id: uuid.UUID, call_id: uuid.UUID, now: da
     if transfer.status == "cancelled":
         session.rollback()
         return CancelOutcome(transfer, "already_cancelled")
-    if transfer.status not in ("waiting", "accepted"):
+    if transfer.status not in ("waiting", "accepted", "connecting"):
         session.rollback()
         raise ApiError(409, "not_cancellable", "This transfer can no longer be cancelled.", status=transfer.status)
 
     transfer.status, transfer.ended_at, transfer.failure_reason = "cancelled", now, "cancelled_by_caller"
     session.commit()
+    transfer_cleanup.reconcile(session, now, force=True)
     return CancelOutcome(transfer, "cancelled")
+
+
+# ---- joining the customer's room, being connected, ending (phase 2) ---------------------------------------------
+
+
+def _assigned_locked(session: Session, transfer_id: uuid.UUID, employee_id: uuid.UUID) -> HumanTransferRequest:
+    transfer = _locked(session, transfer_id)
+    if transfer.assigned_employee_id != employee_id:
+        session.rollback()
+        if transfer.status == "waiting" or transfer.assigned_employee_id is None:
+            raise _closed_error(transfer) if transfer.status != "waiting" else ApiError(
+                409, "not_accepted", "Accept the call first."
+            )
+        raise ApiError(403, "not_assigned", "This call is assigned to another team member.")
+    return transfer
+
+
+@dataclass(frozen=True)
+class JoinInfo:
+    transfer: HumanTransferRequest
+    room: str  # the customer's existing LiveKit room (the call record's trusted session id)
+    seconds_left: int  # how long a token for this join may live
+
+
+def join(session: Session, transfer_id: uuid.UUID, employee_id: uuid.UUID, now: datetime | None = None) -> JoinInfo:
+    """The assigned employee may enter the customer's room. Allowed only while the request is accepted
+    or connecting, before its deadline, and while the original call is still running. Safe to repeat
+    (a page reload re-joins); never after cancellation, expiry or someone else's assignment."""
+
+    now = now or utcnow()
+    require_employee(session, employee_id)
+    sweep(session, now)
+    transfer = _assigned_locked(session, transfer_id, employee_id)
+
+    if transfer.status not in ("accepted", "connecting"):
+        session.rollback()
+        raise _closed_error(transfer) if transfer.status != "connected" else ApiError(
+            409, "already_connected", "You are already connected to this call."
+        )
+    deadline = _utc(transfer.connect_deadline_at) if transfer.connect_deadline_at else now
+    if deadline <= now:
+        session.rollback()
+        raise ApiError(409, "request_expired", "This request has expired.")
+    call = session.get(CallRecord, transfer.call_id)
+    if call is None or call.status != "in_progress":
+        session.rollback()
+        raise ApiError(409, "call_not_active", "The customer has already left.")
+
+    transfer.status = "connecting"
+    session.commit()
+    return JoinInfo(transfer, call.session_id, max(1, int((deadline - now).total_seconds())))
+
+
+def mark_connected(session: Session, transfer_id: uuid.UUID, employee_id: uuid.UUID, now: datetime | None = None) -> HumanTransferRequest:
+    """Called by the website server AFTER it verified the employee in the LiveKit room (identity,
+    active connection, published microphone, customer present). Idempotent."""
+
+    now = now or utcnow()
+    require_employee(session, employee_id)
+    sweep(session, now)
+    transfer = _assigned_locked(session, transfer_id, employee_id)
+
+    if transfer.status == "connected":
+        session.rollback()
+        return transfer
+    if transfer.status != "connecting":
+        session.rollback()
+        raise _closed_error(transfer) if transfer.status != "accepted" else ApiError(
+            409, "not_joined", "Join the call first."
+        )
+    call = session.get(CallRecord, transfer.call_id)
+    if call is None or call.status != "in_progress":
+        session.rollback()
+        raise ApiError(409, "call_not_active", "The customer has already left.")
+
+    transfer.status, transfer.connected_at, transfer.connect_deadline_at = "connected", now, None
+    session.commit()
+    return transfer
+
+
+def complete(session: Session, transfer_id: uuid.UUID, employee_id: uuid.UUID, reason: str, now: datetime | None = None) -> tuple[HumanTransferRequest, str]:
+    """The human conversation is over: the employee ended it (employee_ended) or saw the customer leave
+    (customer_left). Finishes the transfer and, once, the ORIGINAL call record. A request that was only
+    accepted or joining closes as failed and leaves the call to the AI. Repeats are harmless."""
+
+    now = now or utcnow()
+    require_employee(session, employee_id)
+    sweep(session, now)
+    transfer = _assigned_locked(session, transfer_id, employee_id)
+
+    if transfer.status in ("completed", "failed", "cancelled", "timed_out", "unavailable"):
+        session.rollback()
+        return transfer, "already_closed"
+
+    if transfer.status == "connected":
+        transfer.status, transfer.ended_at = "completed", now
+        if reason == "customer_left":
+            _finish_call(session, transfer.call_id, "disconnected", "participant_disconnected", now)
+        else:
+            _finish_call(session, transfer.call_id, "completed", "unknown", now)
+        result = "completed"
+    else:  # accepted or connecting: the employee never reached the customer
+        transfer.status, transfer.ended_at, transfer.failure_reason = "failed", now, "employee_left"
+        result = "released"
+    session.commit()
+    transfer_cleanup.reconcile(session, now, force=True)
+    return transfer, result

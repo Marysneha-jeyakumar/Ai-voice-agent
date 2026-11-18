@@ -138,9 +138,10 @@ def test_the_settings_are_the_approved_defaults(client):
 
     assert (presence["heartbeat_seconds"], presence["expiry_seconds"]) == (10, 30)
     assert settings.transfer_waiting_timeout_seconds == 60 and settings.transfer_connect_deadline_seconds == 60
-    assert settings.human_support_timezone == "Asia/Colombo"
-    assert (settings.human_support_start, settings.human_support_end) == ("09:30", "17:30")
-    assert settings.human_support_days is None  # working days are never assumed
+    defaults = type(settings).model_fields  # the code's defaults, whatever is in a developer's .env
+    assert defaults["human_support_timezone"].default == "Asia/Colombo"
+    assert (defaults["human_support_start"].default, defaults["human_support_end"].default) == ("09:30", "17:30")
+    assert defaults["human_support_days"].default is None  # working days are never assumed
 
 
 def test_a_heartbeat_updates_presence_but_does_not_make_an_offline_employee_available(client, sqlite_factory):
@@ -274,6 +275,8 @@ def test_the_support_schedule_needs_configured_days_and_uses_the_business_timezo
     sunday_10 = datetime(2026, 11, 22, 4, 30, tzinfo=UTC)
     monday_18_30 = datetime(2026, 11, 23, 13, 0, tzinfo=UTC)
 
+    for name, value in (("human_support_start", "09:30"), ("human_support_end", "17:30"), ("human_support_timezone", "Asia/Colombo")):
+        monkeypatch.setattr(settings, name, value)  # independent of a developer's .env
     monkeypatch.setattr(settings, "human_support_days", None)
     assert REAL_SUPPORT_OPEN(monday_10) is False  # days are never assumed
     monkeypatch.setattr(settings, "human_support_days", "Mon,Tue,Wed,Thu,Fri")
@@ -852,3 +855,456 @@ def test_postgresql_declines_close_a_request_only_when_nobody_eligible_is_left(p
         second = transfers.decline(session, transfer, b)
 
     assert (first.result, second.result) == ("declined", "closed_all_declined")
+
+
+# =====================================================================================================================
+# Phase 2: joining the customer's room, being connected, handoff-aware finalization
+# =====================================================================================================================
+
+
+def accepted(client, emp_name="emp-h"):
+    """An accepted transfer: (employee id, call id, transfer id)."""
+
+    emp = employee(client, emp_name)
+    online(client, emp)
+    call = new_call(client)
+    transfer = ask(client, call).json()["transfer"]["transfer_id"]
+    assert accept(client, transfer, emp).status_code == 200
+    return emp, call, transfer
+
+
+def join(client, transfer, emp):
+    return post(client, f"/api/transfers/{transfer}/join", {"employee_id": emp})
+
+
+def connected(client, transfer, emp):
+    return post(client, f"/api/transfers/{transfer}/connected", {"employee_id": emp})
+
+
+def finish(client, transfer, emp, reason="employee_ended"):
+    return post(client, f"/api/transfers/{transfer}/complete", {"employee_id": emp, "reason": reason})
+
+
+def call_of(client, call):
+    return client.get(f"/api/calls/{call}", headers=HEADERS).json()["call"]
+
+
+def test_the_assigned_employee_gets_the_customers_room_and_the_request_becomes_connecting(client, sqlite_factory):
+    emp, call, transfer = accepted(client)
+
+    response = join(client, transfer, emp)
+
+    body = response.json()
+    session_id = call_of(client, call)["session_id"]
+    assert response.status_code == 200 and body["room"] == session_id
+    assert body["customer_identity"] == "web-" + session_id.removeprefix("call-")
+    assert 1 <= body["seconds_left"] <= 60 and body["transfer"]["status"] == "connecting"
+    assert rows(sqlite_factory, HumanTransferRequest)[0].connected_at is None  # a token is not a connection
+
+
+def test_only_the_assigned_employee_can_join(client):
+    emp, call, transfer = accepted(client)
+    other = employee(client, "emp-other")
+    online(client, other)
+
+    stranger = join(client, transfer, other)
+
+    assert stranger.status_code == 403 and stranger.json()["error"] == "not_assigned"
+    assert join(client, transfer, str(uuid.uuid4())).status_code == 403  # not even an account
+    assert client.post(f"/api/transfers/{transfer}/join", json={"employee_id": emp}).status_code == 401
+
+
+def test_a_waiting_request_cannot_be_joined_before_it_is_accepted(client):
+    emp = employee(client)
+    transfer = waiting(client, emp)
+
+    assert join(client, transfer, emp).status_code == 409
+
+
+def test_no_token_info_after_cancellation_or_expiry_or_a_finished_call(client, sqlite_factory):
+    emp, call, transfer = accepted(client)
+    post(client, f"/api/transfers/{transfer}/cancel", {"call_id": call})
+    assert join(client, transfer, emp).json()["error"] == "request_cancelled"
+
+    emp2, call2, transfer2 = accepted(client, "emp-two")
+    age(sqlite_factory, HumanTransferRequest, connect_deadline_at=datetime.now(UTC) - timedelta(seconds=1))
+    assert join(client, transfer2, emp2).status_code == 409  # released at its deadline
+
+    emp3, call3, transfer3 = accepted(client, "emp-three")
+    client.patch(f"/api/calls/{call3}", json={"status": "completed"}, headers=HEADERS)
+    assert join(client, transfer3, emp3).status_code == 409  # the customer already left
+
+
+def test_a_page_reload_can_join_again_while_connecting_but_not_after_connected(client):
+    emp, call, transfer = accepted(client)
+    assert join(client, transfer, emp).status_code == 200
+    assert join(client, transfer, emp).status_code == 200  # re-join before connected
+    assert connected(client, transfer, emp).status_code == 200
+
+    assert join(client, transfer, emp).json()["error"] == "already_connected"
+
+
+def test_connected_needs_joining_first_and_is_idempotent(client, sqlite_factory):
+    emp, call, transfer = accepted(client)
+
+    assert connected(client, transfer, emp).json()["error"] == "not_joined"  # accepting alone is not enough
+    join(client, transfer, emp)
+    first, again = connected(client, transfer, emp), connected(client, transfer, emp)
+
+    assert first.json()["transfer"]["status"] == "connected" and again.status_code == 200
+    saved = rows(sqlite_factory, HumanTransferRequest)[0]
+    assert saved.connected_at is not None and saved.connect_deadline_at is None
+    assert connected(client, transfer, str(uuid.uuid4())).status_code == 403
+
+
+def test_delayed_requests_cannot_reopen_a_cancelled_or_completed_transfer(client):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+    post(client, f"/api/transfers/{transfer}/cancel", {"call_id": call})
+    assert connected(client, transfer, emp).json()["error"] == "request_cancelled"
+    assert join(client, transfer, emp).json()["error"] == "request_cancelled"
+
+    emp2, call2, transfer2 = accepted(client, "emp-two")
+    join(client, transfer2, emp2)
+    connected(client, transfer2, emp2)
+    finish(client, transfer2, emp2)
+    assert join(client, transfer2, emp2).status_code == 409
+    assert connected(client, transfer2, emp2).status_code == 409
+
+
+def test_a_customer_can_cancel_while_the_employee_is_connecting_and_the_employee_is_released(client):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+
+    cancelled = post(client, f"/api/transfers/{transfer}/cancel", {"call_id": call})
+
+    assert cancelled.json()["result"] == "cancelled"
+    assert pending(client, emp)["presence"]["status"] == "available" and pending(client, emp)["active"] is None
+
+
+def test_a_connected_transfer_cannot_be_cancelled_by_the_ai_side(client):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+    connected(client, transfer, emp)
+
+    assert post(client, f"/api/transfers/{transfer}/cancel", {"call_id": call}).status_code == 409
+
+
+def test_the_ai_closing_its_session_does_not_finish_a_call_that_has_a_human_connected(client):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+    connected(client, transfer, emp)
+
+    response = client.patch(
+        f"/api/calls/{call}",
+        json={"status": "disconnected", "end_reason": "participant_disconnected", "summary": "Wanted pricing.",
+              "summary_status": "completed", "call_purpose": "Pricing", "outcome": "general_enquiry"},
+        headers=HEADERS,
+    )
+
+    kept = response.json()["call"]
+    assert kept["status"] == "in_progress" and kept["ended_at"] is None  # the call goes on
+    assert kept["summary"] == "Wanted pricing." and kept["outcome"] == "general_enquiry"  # the AI's work is kept
+    again = client.patch(f"/api/calls/{call}", json={"status": "completed"}, headers=HEADERS).json()["call"]
+    assert again["status"] == "in_progress"  # duplicate or racing finalization is ignored too
+
+
+def test_ending_the_human_conversation_finishes_the_original_call_once(client, sqlite_factory):
+    emp, call, transfer = accepted(client)
+    before = call_of(client, call)
+    join(client, transfer, emp)
+    connected(client, transfer, emp)
+
+    first = finish(client, transfer, emp)
+    again = finish(client, transfer, emp)
+
+    assert first.json()["result"] == "completed" and again.json()["result"] == "already_closed"
+    done = call_of(client, call)
+    assert done["status"] == "completed" and done["ended_at"] and done["duration_seconds"] is not None
+    for field in ("id", "call_reference", "started_at", "customer_id", "lead_id", "appointment_id"):
+        assert done[field] == before[field], field
+    assert len(rows(sqlite_factory, CallRecord)) == 1
+    assert pending(client, emp)["presence"]["status"] == "available"  # the employee is free again
+
+
+def test_a_booked_calls_outcome_is_kept_when_the_human_call_ends(client, sqlite_factory):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+    connected(client, transfer, emp)
+    client.patch(f"/api/calls/{call}", json={"outcome": "follow_up_required", "summary_status": "skipped"}, headers=HEADERS)
+
+    finish(client, transfer, emp, "customer_left")
+
+    done = call_of(client, call)
+    assert done["outcome"] == "follow_up_required"  # the business outcome is never replaced by "human"
+    assert done["status"] == "disconnected" and done["end_reason"] == "participant_disconnected"
+
+
+def test_an_employee_who_leaves_before_connecting_releases_without_ending_the_call(client):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+
+    result = finish(client, transfer, emp)
+
+    assert result.json()["result"] == "released" and result.json()["transfer"]["status"] == "failed"
+    assert call_of(client, call)["status"] == "in_progress"  # the AI conversation is still available
+    assert pending(client, emp)["presence"]["status"] == "available"
+
+
+def test_the_call_ending_cancels_a_request_still_in_progress(client):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+
+    client.patch(f"/api/calls/{call}", json={"status": "disconnected"}, headers=HEADERS)
+
+    assert client.get(f"/api/transfers/{transfer}", params={"call_id": call}, headers=HEADERS).json()["transfer"]["status"] == "cancelled"
+    assert pending(client, emp)["presence"]["status"] == "available"
+
+
+def test_a_silent_employee_during_a_connected_call_is_reconciled_by_the_heartbeat_rule(client, sqlite_factory):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+    connected(client, transfer, emp)
+    age(sqlite_factory, EmployeePresence, last_seen_at=datetime.now(UTC) - timedelta(seconds=90))
+
+    state = client.get(f"/api/transfers/{transfer}", params={"call_id": call}, headers=HEADERS).json()["transfer"]  # any API use sweeps
+
+    assert state["status"] == "failed" and state["failure_reason"] == "employee_lost"
+    done = call_of(client, call)
+    assert done["status"] == "disconnected" and done["ended_at"]
+
+
+def test_a_heartbeating_employee_keeps_a_long_human_call_open(client, sqlite_factory):
+    emp, call, transfer = accepted(client)
+    join(client, transfer, emp)
+    connected(client, transfer, emp)
+    age(sqlite_factory, EmployeePresence, last_seen_at=datetime.now(UTC) - timedelta(seconds=20))
+    post(client, "/api/employees/heartbeat", {"employee_id": emp})
+
+    state = client.get(f"/api/transfers/{transfer}", params={"call_id": call}, headers=HEADERS).json()["transfer"]
+
+    assert state["status"] == "connected" and call_of(client, call)["status"] == "in_progress"
+
+
+def test_the_agent_sees_which_employee_holds_the_transfer_but_employees_never_do(client):
+    emp, call, transfer = accepted(client)
+
+    agent = client.get(f"/api/transfers/{transfer}", params={"call_id": call}, headers=HEADERS).json()["transfer"]
+    mine = client.get(f"/api/transfers/{transfer}", params={"employee_id": emp}, headers=HEADERS).json()["transfer"]
+
+    assert agent["employee_id"] == emp and mine["employee_id"] is None and mine["call_id"] is None
+
+
+def test_an_unknown_complete_reason_is_refused(client):
+    emp, call, transfer = accepted(client)
+
+    assert post(client, f"/api/transfers/{transfer}/complete", {"employee_id": emp, "reason": "bored"}).status_code == 422
+
+
+# =====================================================================================================================
+# PostgreSQL: Phase 2 operations racing each other (real row locks, real threads)
+# =====================================================================================================================
+
+
+def pg_connecting(pg):
+    """(employee, call, transfer) with the employee accepted and joined (connecting)."""
+
+    emp = make_user(pg, f"emp-{uuid.uuid4().hex[:6]}")
+    go_online(pg, emp)
+    call = make_call(pg)
+    transfer = open_request(pg, call)
+    with pg() as session:
+        transfers.accept(session, transfer, emp)
+    with pg() as session:
+        transfers.join(session, transfer, emp)
+    return emp, call, transfer
+
+
+def pg_connected(pg):
+    emp, call, transfer = pg_connecting(pg)
+    with pg() as session:
+        transfers.mark_connected(session, transfer, emp)
+    return emp, call, transfer
+
+
+def test_postgresql_join_versus_cancel_always_ends_cancelled_and_frees_the_employee(pg):
+    for _ in range(8):
+        emp = make_user(pg, f"emp-{uuid.uuid4().hex[:6]}")
+        go_online(pg, emp)
+        call = make_call(pg)
+        transfer = open_request(pg, call)
+        with pg() as session:
+            transfers.accept(session, transfer, emp)
+
+        def joining(transfer=transfer, emp=emp):
+            with pg() as session:
+                return transfers.join(session, transfer, emp)
+
+        def cancelling(transfer=transfer, call=call):
+            with pg() as session:
+                return transfers.cancel(session, transfer, call)
+
+        results = race([joining, cancelling])
+
+        assert all(isinstance(r, (transfers.JoinInfo, transfers.CancelOutcome, ApiError)) for r in results), results
+        with pg() as session:
+            assert session.get(HumanTransferRequest, transfer).status == "cancelled"  # whichever ran first
+            assert count_assigned(session, emp) == 0  # the employee is free, never stuck "connecting"
+
+
+def test_postgresql_connected_versus_cancel_has_exactly_one_winner(pg):
+    for _ in range(8):
+        emp, call, transfer = pg_connecting(pg)
+
+        def marking(transfer=transfer, emp=emp):
+            with pg() as session:
+                return transfers.mark_connected(session, transfer, emp)
+
+        def cancelling(transfer=transfer, call=call):
+            with pg() as session:
+                return transfers.cancel(session, transfer, call)
+
+        marked, cancelled = race([marking, cancelling])
+
+        with pg() as session:
+            status = session.get(HumanTransferRequest, transfer).status
+        if isinstance(cancelled, transfers.CancelOutcome):  # cancel first: connecting is refused
+            assert status == "cancelled" and isinstance(marked, ApiError)
+        else:  # connected first: the cancel is refused, never both
+            assert status == "connected" and isinstance(marked, HumanTransferRequest)
+            assert isinstance(cancelled, ApiError) and cancelled.code == "not_cancellable"
+
+
+def test_postgresql_two_concurrent_complete_requests_finish_the_call_once(pg):
+    for _ in range(8):
+        emp, call, transfer = pg_connected(pg)
+
+        def completing(transfer=transfer, emp=emp):
+            with pg() as session:
+                return transfers.complete(session, transfer, emp, "employee_ended")
+
+        results = race([completing, completing])
+
+        assert all(isinstance(r, tuple) for r in results), results
+        assert sorted(r[1] for r in results) == ["already_closed", "completed"]  # exactly one did the work
+        with pg() as session:
+            record = session.get(CallRecord, call)
+            assert record.status == "completed" and record.ended_at is not None
+            assert session.get(HumanTransferRequest, transfer).status == "completed"
+
+
+def test_postgresql_ai_finalization_versus_mark_connected_never_ends_a_call_with_a_human_connected(pg, monkeypatch):
+    import main
+    from lead_helpers import make_client
+
+    client = make_client(pg, monkeypatch)
+    try:
+        for _ in range(10):
+            emp, call, transfer = pg_connecting(pg)
+
+            def marking(transfer=transfer, emp=emp):
+                with pg() as session:
+                    return transfers.mark_connected(session, transfer, emp)
+
+            def finalizing(call=call):
+                return client.patch(f"/api/calls/{call}", json={"status": "disconnected"}, headers=HEADERS)
+
+            race([marking, finalizing])
+
+            with pg() as session:
+                status = session.get(HumanTransferRequest, transfer).status
+                call_status = session.get(CallRecord, call).status
+            if status == "connected":
+                assert call_status == "in_progress"  # the AI's finish was ignored: the human call goes on
+            else:
+                assert status == "cancelled" and call_status == "disconnected"  # the call ended first, consistently
+            assert not (status == "connected" and call_status != "in_progress")
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_postgresql_the_lost_call_sweep_cannot_overwrite_a_completed_transfer(pg):
+    for _ in range(8):
+        emp, call, transfer = pg_connected(pg)
+        with pg() as session:  # the employee has been silent for a while
+            session.execute(update(EmployeePresence).where(EmployeePresence.user_id == emp).values(last_seen_at=datetime.now(UTC) - timedelta(seconds=120)))
+            session.commit()
+
+        def sweeping():
+            with pg() as session:
+                transfers.sweep(session, datetime.now(UTC))
+
+        def completing(transfer=transfer, emp=emp):
+            with pg() as session:
+                return transfers.complete(session, transfer, emp, "employee_ended")
+
+        race([sweeping, completing])
+
+        with pg() as session:
+            transfer_row = session.get(HumanTransferRequest, transfer)
+            record = session.get(CallRecord, call)
+            assert record.ended_at is not None
+            # the two agree: either the sweep closed it as lost, or the employee completed it, never a mix
+            assert (transfer_row.status, record.status) in (("failed", "disconnected"), ("completed", "completed"))
+            if transfer_row.status == "failed":
+                assert transfer_row.failure_reason == "employee_lost"
+
+
+def test_postgresql_concurrent_cleanup_passes_make_one_attempt_and_end_completed(pg, monkeypatch):
+    """Several passes at once: one claims the row (a lease committed before the LiveKit call, SKIP LOCKED), the
+    others find nothing due. The state ends consistent, with exactly one attempt and one removal."""
+
+    import time as _time
+
+    from app import livekit_admin, transfer_cleanup
+    from pydantic import SecretStr
+
+    emp, call, transfer = pg_connecting(pg)
+    with pg() as session:
+        transfers.cancel(session, transfer, call)  # closed; cleanup is off, so nothing is marked yet
+    monkeypatch.setattr(settings, "livekit_url", "wss://example.livekit.cloud")
+    monkeypatch.setattr(settings, "livekit_api_key", "key-for-tests")
+    monkeypatch.setattr(settings, "livekit_api_secret", SecretStr("secret-for-tests-0123456789abcdef"))
+    calls = []
+
+    def slow_remove(room, identity):
+        calls.append(identity)
+        _time.sleep(0.3)  # long enough for every other pass to look
+
+    monkeypatch.setattr(livekit_admin, "remove_participant", slow_remove)
+
+    def cleaning():
+        with pg() as session:
+            return transfer_cleanup.reconcile(session, force=True)
+
+    results = race([cleaning for _ in range(5)])
+
+    assert all(isinstance(r, int) for r in results), results
+    assert sum(results) == 1 and calls == [f"employee-{transfer}"]
+    with pg() as session:
+        row = session.get(HumanTransferRequest, transfer)
+        assert (row.cleanup_status, row.cleanup_remaining, row.cleanup_attempts) == ("completed", None, 1)
+
+
+def test_postgresql_cleanup_state_survives_a_new_session_and_a_failed_attempt_stays_pending(pg, monkeypatch):
+    from app import livekit_admin, transfer_cleanup
+    from pydantic import SecretStr
+
+    emp, call, transfer = pg_connecting(pg)
+    with pg() as session:
+        transfers.cancel(session, transfer, call)
+    monkeypatch.setattr(settings, "livekit_url", "wss://example.livekit.cloud")
+    monkeypatch.setattr(settings, "livekit_api_key", "key-for-tests")
+    monkeypatch.setattr(settings, "livekit_api_secret", SecretStr("secret-for-tests-0123456789abcdef"))
+
+    def broken(room, identity):
+        raise livekit_admin.LiveKitAdminError("RemoveParticipant: LiveKit could not be reached.")
+
+    monkeypatch.setattr(livekit_admin, "remove_participant", broken)
+    with pg() as session:
+        transfer_cleanup.reconcile(session, force=True)
+
+    with pg() as fresh:  # as after a restart: only the database remains
+        row = fresh.get(HumanTransferRequest, transfer)
+        assert (row.cleanup_status, row.cleanup_remaining, row.cleanup_attempts) == ("pending", "employee", 1)
+        assert row.cleanup_next_attempt_at is not None and "could not be reached" in row.cleanup_error

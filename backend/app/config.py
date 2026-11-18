@@ -74,6 +74,12 @@ class Settings(BaseSettings):
     demo_duration_minutes: int = 30
     slot_interval_minutes: int = 30
     max_availability_slots: int = 3
+    # LiveKit project credentials, used ONLY to remove a team member from a customer's room, revoke their
+    # token and close the room when a human call ends (the same values as the website and the agent use).
+    # Empty means access cleanup is off: the transfer still closes in the database, and a warning is logged.
+    livekit_url: str | None = None
+    livekit_api_key: str | None = None
+    livekit_api_secret: SecretStr | None = None
     # Human support (transfer of a call to a team member). Kept apart from the Calendar settings above.
     # Times are HH:MM in HUMAN_SUPPORT_TIMEZONE, checked when a transfer is requested. The working
     # days are deliberately NOT assumed: while HUMAN_SUPPORT_DAYS is empty, human support is closed.

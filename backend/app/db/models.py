@@ -540,6 +540,20 @@ class HumanTransferRequest(Base):
     connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     failure_reason: Mapped[str | None] = mapped_column(String(40))
+    # Persistent LiveKit access cleanup (see app/transfer_cleanup.py). none: nothing recorded yet (a closed
+    # transfer with an employee is found and marked pending); pending: work remains; completed: every
+    # required operation succeeded; abandoned: given up after too many attempts (logged as an error).
+    cleanup_status: Mapped[str] = mapped_column(
+        String(10), default="none", server_default="none"
+    )
+    # The operations still to do, comma separated: employee, room, customer. NULL when none.
+    cleanup_remaining: Mapped[str | None] = mapped_column(String(40))
+    cleanup_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cleanup_last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Not before this time (back-off, and a short lease while an attempt is running).
+    cleanup_next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # What went wrong, in words with no credentials and no provider text.
+    cleanup_error: Mapped[str | None] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now()
     )
@@ -552,6 +566,11 @@ class HumanTransferRequest(Base):
 
     __table_args__ = (
         CheckConstraint(_one_of("status", TRANSFER_STATUSES), name="status_valid"),
+        CheckConstraint(
+            _one_of("cleanup_status", ("none", "pending", "completed", "abandoned")),
+            name="cleanup_status_valid",
+        ),
+        Index("ix_human_transfer_requests_cleanup", "cleanup_status", "cleanup_next_attempt_at"),
         CheckConstraint(
             f"NOT ({_ASSIGNED_SQL}) OR assigned_employee_id IS NOT NULL",
             name="assigned_has_employee",

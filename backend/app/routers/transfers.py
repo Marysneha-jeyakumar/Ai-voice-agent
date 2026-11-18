@@ -50,6 +50,7 @@ class TransferOut(BaseModel):
     failure_reason: str | None
     # Only in answers to the trusted agent.
     call_id: uuid.UUID | None = None
+    employee_id: uuid.UUID | None = None
 
 
 def transfer_out(info: transfers.TransferInfo, *, for_agent: bool = False) -> TransferOut:
@@ -80,6 +81,7 @@ def transfer_out(info: transfers.TransferInfo, *, for_agent: bool = False) -> Tr
         connect_deadline_at=t.connect_deadline_at,
         failure_reason=t.failure_reason,
         call_id=t.call_id if for_agent else None,
+        employee_id=t.assigned_employee_id if for_agent else None,
     )
 
 
@@ -224,6 +226,66 @@ def decline_transfer(
 class StatusResponse(BaseModel):
     success: bool = True
     transfer: TransferOut
+
+
+class JoinResponse(BaseModel):
+    success: bool = True
+    transfer: TransferOut
+    # The customer's existing room and the identity the customer joined with, for the website server
+    # to scope the employee's token to. Never sent to a browser as such.
+    room: str
+    customer_identity: str
+    seconds_left: int
+
+
+@router.post("/{transfer_id}/join", response_model=JoinResponse)
+def join_transfer(
+    transfer_id: uuid.UUID, body: EmployeeBody, session: Annotated[Session, Depends(get_session)]
+) -> JoinResponse:
+    """The assigned employee may enter the customer's room (not cancelled, not expired, call running)."""
+
+    outcome = transfers.join(session, transfer_id, body.employee_id)
+    info = transfers.describe(session, [outcome.transfer])[0]
+    room = outcome.room
+    return JoinResponse(
+        transfer=transfer_out(info),
+        room=room,
+        customer_identity="web-" + room.removeprefix("call-"),
+        seconds_left=outcome.seconds_left,
+    )
+
+
+@router.post("/{transfer_id}/connected", response_model=StatusResponse)
+def connected_transfer(
+    transfer_id: uuid.UUID, body: EmployeeBody, session: Annotated[Session, Depends(get_session)]
+) -> StatusResponse:
+    """Only the website server calls this, after verifying the employee in the LiveKit room."""
+
+    transfer = transfers.mark_connected(session, transfer_id, body.employee_id)
+    return StatusResponse(transfer=transfer_out(transfers.describe(session, [transfer])[0]))
+
+
+class CompleteBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    employee_id: uuid.UUID
+    reason: Literal["employee_ended", "customer_left"]
+
+
+class CompleteResponse(BaseModel):
+    success: bool = True
+    result: str  # completed | released | already_closed
+    transfer: TransferOut
+
+
+@router.post("/{transfer_id}/complete", response_model=CompleteResponse)
+def complete_transfer(
+    transfer_id: uuid.UUID, body: CompleteBody, session: Annotated[Session, Depends(get_session)]
+) -> CompleteResponse:
+    transfer, result = transfers.complete(session, transfer_id, body.employee_id, body.reason)
+    return CompleteResponse(result=result, transfer=transfer_out(transfers.describe(session, [transfer])[0]))
+
+
 
 
 @router.get("/{transfer_id}", response_model=StatusResponse)

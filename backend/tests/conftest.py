@@ -98,3 +98,15 @@ def lead_pg_factory(lead_pg_engine) -> sessionmaker[Session]:
         connection.exec_driver_sql("TRUNCATE leads, customers CASCADE")
 
     return sessionmaker(lead_pg_engine, expire_on_commit=False)
+
+
+@pytest.fixture(autouse=True)
+def no_real_livekit(monkeypatch):
+    """No test may ever reach LiveKit Cloud, even when a developer's .env holds real credentials."""
+
+    from app import transfer_cleanup
+    from app.config import settings
+
+    for name in ("livekit_url", "livekit_api_key", "livekit_api_secret"):
+        monkeypatch.setattr(settings, name, None)
+    transfer_cleanup.reset_state()
