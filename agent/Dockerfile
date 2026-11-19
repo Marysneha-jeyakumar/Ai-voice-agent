@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1
 
-# Use the official UV Python base image with Python 3.14 on Debian Bookworm
+# Use the official UV Python base image on Debian Bookworm.
+# Python 3.12 is what CI and local development run, so the image runs what is tested.
 # UV is a fast Python package manager that provides better performance than pip
 # We use the slim variant to keep the image size smaller while still having essential tools
-ARG PYTHON_VERSION=3.14
+ARG PYTHON_VERSION=3.12
 FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-bookworm-slim AS base
 
 # Keeps Python from buffering stdout and stderr to avoid situations where
@@ -14,6 +15,10 @@ ENV PYTHONUNBUFFERED=1
 # doesn't pay the compilation cost. This reduces agent cold-start time at the
 # expense of a slightly longer build.
 ENV UV_COMPILE_BYTECODE=1
+
+# Production dependencies only: ruff, pytest and pip-audit stay out of the image, and `uv` never tries to
+# install them when it is asked to run something.
+ENV UV_NO_DEV=1
 
 # Ensure local models are downloaded to a shared directory accessible by all stages.
 ENV HF_HOME=/app/.cache/huggingface
@@ -46,7 +51,7 @@ RUN mkdir -p src
 # --locked ensures we use exact versions from uv.lock for reproducible builds
 # This creates a virtual environment and installs all dependencies
 # Ensure your uv.lock file is checked in for consistency across environments
-RUN uv sync --locked
+RUN uv sync --locked --no-dev
 
 # Pre-download any ML models or files the agent needs
 # This runs before COPY . . so the download layer is cached across code-only changes.
@@ -84,7 +89,14 @@ WORKDIR /app
 # This improves security by not running as root
 USER appuser
 
-# Run the AgentServer using UV
-# UV will activate the virtual environment and run the agent.
+# Run the AgentServer from the locked virtual environment (same command as `uv run src/agent.py start`).
+# The Python process is started directly, so it receives SIGTERM itself: a `docker stop` lets the worker drain
+# (stop taking new calls, finish current ones) instead of being cut off. Compose also runs it under an init process.
 # The "start" command tells the AgentServer to connect to LiveKit and begin waiting for jobs.
-CMD ["uv", "run", "src/agent.py", "start"]
+# No secret is in the image: LiveKit, Anthropic, Groq and Azure keys arrive as environment variables at run time.
+ENV PATH="/app/.venv/bin:$PATH"
+
+# The worker's own health endpoint (port 8081) answers once it is connected and ready for jobs.
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=5   CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/', timeout=4)"]
+
+CMD ["python", "src/agent.py", "start"]

@@ -34,6 +34,7 @@ The agent never connects to either database; everything goes through the FastAPI
 | `frontend/` | Next.js demo app (still the default template; not connected to the agent) |
 | `docs/testing.md` | Test guide: commands, example questions, expected behaviour |
 | `docs/architecture.md` | How the agent, backend and website fit together, where each rule lives, how to extend it |
+| `docs/docker.md` | Run the whole application in Docker Compose: build, start, logs, migrations, persistence, troubleshooting |
 
 ## Requirements
 

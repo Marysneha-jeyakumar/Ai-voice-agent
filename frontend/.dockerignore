@@ -1,0 +1,26 @@
+# Build context for frontend/Dockerfile. Nothing secret, nothing generated.
+node_modules
+.next
+out
+build
+coverage
+tsconfig.tsbuildinfo
+next-env.d.ts
+
+# Secrets and local environment files (never baked into an image)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Not needed to build or run the site
+tests
+Dockerfile
+.dockerignore
+.git
+.gitignore
+.vscode
+.idea
+*.log
+*.md

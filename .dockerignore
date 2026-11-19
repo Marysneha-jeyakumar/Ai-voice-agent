@@ -1,0 +1,56 @@
+# Used by the backend image build, whose context is the repository root (backend/Dockerfile).
+# The agent and the website have their own .dockerignore and build from their own folders.
+# Rule of thumb: nothing secret, nothing generated, nothing the running backend does not need.
+
+# Version control, CI, editors
+.git
+.github
+.vscode
+.idea
+.claude
+
+# Secrets and local environment files (never baked into an image)
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+backend/secrets
+**/*.pem
+**/*.key
+**/credentials.json
+**/token.json
+**/client_secret*.json
+
+# Generated files and dependencies (rebuilt inside the image)
+**/.venv
+**/venv
+**/node_modules
+**/.next
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/*.egg-info
+**/*.log
+**/tsconfig.tsbuildinfo
+
+# The local ChromaDB index lives in a Docker volume, not in the image
+backend/data
+
+# Other components, tests and documentation
+frontend
+agent
+backend/tests
+docs
+tests
+*.md
+!knowledge/**/*.md
+scripts/*.ps1
+scripts/authorize_google_calendar.py
+scripts/check_google_calendar.py
+scripts/scrape_company_site.py
+scripts/test_lead_capture.ps1
+
+# Raw scraped pages are not indexed (folders starting with _ are skipped by the loader)
+knowledge/_raw_website

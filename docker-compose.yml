@@ -1,22 +1,67 @@
-# Local PostgreSQL for development only. Production uses a managed PostgreSQL
-# (any standard provider); the application only needs DATABASE_URL.
+# TaskForce AI: the whole application in containers.
 #
-#   docker compose up -d       start (credentials come from the git-ignored .env)
-#   docker compose down        stop (data is kept in the named volume)
-#   docker compose down -v     stop and erase the local data volume
+#   postgres      PostgreSQL 16 (the only database), data in a named volume
+#   migrate       runs `alembic upgrade head` ONCE, then exits
+#   backend       FastAPI + the embedded ChromaDB index (index in a named volume)
+#   voice-agent   the LiveKit Agents worker (connects OUT to LiveKit Cloud; no port is published)
+#   frontend      the Next.js website
+#
+#   docker compose --profile app up -d --build   build and start the whole application
+#   docker compose up -d                         just the database (what it has always started), for working
+#                                                with the servers on your own machine
+#   docker compose --profile app down            stop the application (volumes, and so your data, are kept)
+#
+# The application services are in the "app" profile so that the plain `docker compose up -d` used throughout
+# the README and the tests still starts only PostgreSQL and never builds images or takes ports 3000 and 8000.
+# Put COMPOSE_PROFILES=app in .env if you want a plain `docker compose up -d` to start everything.
+#
+# Full guide: docs/docker.md.
+#
+# CONFIGURATION. Two layers, so nothing is copied or baked into an image:
+#   1. A git-ignored .env next to this file: the database login, host ports and file locations (.env.example).
+#   2. Each service's own env file, the same ones used when the servers run on your machine:
+#        backend/.env   agent/.env.local   frontend/.env.local
+#      They hold the real keys. Values set under `environment:` below (Docker host names, container paths)
+#      win over the same names in those files, so a "localhost" written for your machine is not used.
+#
+# Inside the Docker network every service is reached by its service name (http://backend:8000), never by
+# "localhost": inside a container "localhost" is the container itself.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# The backend image is used by `backend` and by the one-shot `migrate`.
+x-backend: &backend
+  profiles: ["app"]
+  image: taskforce-backend:${IMAGE_TAG:-local}
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  env_file:
+    - path: ${BACKEND_ENV_FILE:-./backend/.env}
+      required: false
+  environment: &backend-environment
+    # Docker's postgres service. The password must not contain characters that need URL encoding (@ / : ? #).
+    DATABASE_URL: postgresql://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-taskforce}
+    DATABASE_MIGRATION_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-taskforce}
 
 services:
   postgres:
-    image: postgres:16-alpine
-    container_name: taskforce-postgres
+    image: postgres:16.16-alpine
+    # The name this database has always had. Override it (POSTGRES_CONTAINER_NAME) to run a second copy side by side.
+    container_name: ${POSTGRES_CONTAINER_NAME:-taskforce-postgres}
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-taskforce}
     ports:
-      # Reachable from this computer only.
-      - "127.0.0.1:5432:5432"
+      # Reachable from this computer only (for tools and for running the servers outside Docker).
+      # The other containers use postgres:5432 over the internal network and do not need this line.
+      - "${POSTGRES_BIND:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - taskforce_pgdata:/var/lib/postgresql/data
       # Runs once, when the data volume is first created.
@@ -26,6 +71,97 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 10s
+    logging: *logging
+
+  # Database migrations run here, once per `up`, and nowhere else: the backend never migrates by itself, so
+  # several backend replicas could never run Alembic at the same time.
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *logging
+
+  backend:
+    <<: *backend
+    restart: unless-stopped
+    environment:
+      <<: *backend-environment
+      # Build the knowledge index when the API starts. Safe to leave on: it only embeds what changed,
+      # and the index lives in the rag_data volume.
+      AUTO_INGEST_ON_STARTUP: ${AUTO_INGEST_ON_STARTUP:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${BACKEND_BIND:-127.0.0.1}:${BACKEND_HOST_PORT:-8000}:8000"
+    volumes:
+      # The ChromaDB index (embedded in the API process, not a separate server).
+      - rag_data:/app/backend/data
+      # Google Calendar credentials and token (git-ignored). Optional: without them bookings report "not configured".
+      - ${BACKEND_SECRETS_DIR:-./backend/secrets}:/app/backend/secrets
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      # The first start builds the index, which takes a minute or two.
+      start_period: 180s
+    mem_limit: ${BACKEND_MEM_LIMIT:-3g}
+    logging: *logging
+
+  voice-agent:
+    profiles: ["app"]
+    image: taskforce-voice-agent:${IMAGE_TAG:-local}
+    build:
+      context: ./agent
+    restart: unless-stopped
+    # A worker talks OUT to LiveKit Cloud over wss://: it needs no published port and no inbound connection.
+    env_file:
+      - path: ${AGENT_ENV_FILE:-./agent/.env.local}
+        required: false
+    environment:
+      # The agent reaches the backend over the Docker network.
+      BACKEND_API_URL: http://backend:8000
+      KNOWLEDGE_API_URL: http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    # An init process reaps the worker's job processes, and a stop signal lets the worker drain
+    # (finish current calls) before it is killed.
+    init: true
+    stop_grace_period: ${AGENT_STOP_GRACE_PERIOD:-60s}
+    mem_limit: ${AGENT_MEM_LIMIT:-2g}
+    logging: *logging
+
+  frontend:
+    profiles: ["app"]
+    image: taskforce-frontend:${IMAGE_TAG:-local}
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    env_file:
+      - path: ${FRONTEND_ENV_FILE:-./frontend/.env.local}
+        required: false
+    environment:
+      # The website's SERVER talks to the backend over the Docker network. Nothing in the browser does.
+      BACKEND_API_URL: http://backend:8000
+      # Auth.js must trust the host name it is served on (localhost, a LAN address or a domain).
+      AUTH_TRUST_HOST: "true"
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_HOST_PORT:-3000}:3000"
+    mem_limit: ${FRONTEND_MEM_LIMIT:-768m}
+    logging: *logging
 
 volumes:
+  # Kept under its original name so an existing local database is the same one.
   taskforce_pgdata:
+  rag_data:

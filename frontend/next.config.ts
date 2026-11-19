@@ -3,6 +3,9 @@ import type { NextConfig } from "next";
 // cacheComponents and partialPrefetching from the starter were switched off: this app
 // is almost entirely signed-in, per-user data, which must never be cached or prerendered.
 const nextConfig: NextConfig = {
+  // A self-contained server for the Docker image (frontend/Dockerfile): .next/standalone holds only what
+  // `node server.js` needs. It changes nothing about how `npm run dev` or `npm run build` behave.
+  output: "standalone",
   // The earlier separate pages were merged into the dashboards; old links still work.
   async redirects() {
     return [
