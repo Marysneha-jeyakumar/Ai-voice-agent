@@ -4,10 +4,17 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-from app import call_timeline
+import pytest
+from app import call_timeline, transfers
 from app.db.models import HumanTransferRequest
 from sqlalchemy import select, update
 from test_transfers import HEADERS, accepted, ask, connected, employee, finish, join, new_call, online, post, rows
+
+
+@pytest.fixture(autouse=True)
+def support_is_open(monkeypatch):
+    """Human support hours depend on the developer's .env; these tests are about other behaviour."""
+    monkeypatch.setattr(transfers, "support_open", lambda now: True)
 
 
 def put_resolution(client, transfer, emp, **body):

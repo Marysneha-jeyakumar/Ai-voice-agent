@@ -1,0 +1,28 @@
+# Gitleaks configuration. Extends the built-in rule set; nothing is disabled.
+title = "TaskForce AI voice agent"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Generated and dependency folders that are never committed"
+paths = [
+  '''(^|/)node_modules/''',
+  '''(^|/)\.venv/''',
+  '''(^|/)\.next/''',
+  '''(^|/)uv\.lock$''',
+  '''(^|/)package-lock\.json$''',
+]
+
+# Reviewed false positives. Only the generic "looks like a key" rule is relaxed, and only here:
+# the test folders hold deliberately fake keys (for example a wrong X-Agent-API-Key used to check
+# that the API refuses it), and the router file holds an OpenAPI example (a made-up id and key).
+# Provider-specific rules (Anthropic, AWS, Google, private keys...) still apply to these files.
+[[allowlists]]
+description = "Fake keys in tests and an API example value"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^backend/tests/''',
+  '''^agent/tests/''',
+  '''^backend/app/routers/calendar_booking\.py$''',
+]

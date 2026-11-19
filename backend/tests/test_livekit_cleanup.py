@@ -12,14 +12,20 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 
 import pytest
-from app import livekit_admin, transfer_cleanup
+from app import livekit_admin, transfer_cleanup, transfers
 from app.config import settings
 from app.db.models import EmployeePresence, HumanTransferRequest
 from pydantic import SecretStr
 from sqlalchemy import select, update
-from test_transfers import HEADERS, accept, accepted, ask, connected, employee, finish, join, new_call, online, post, rows
+from test_transfers import HEADERS, accept, accepted, ask, connected, employee, finish, join, new_call, online, post
 
 SECRET = "test-livekit-secret-not-real-0123456789abcdef"
+
+
+@pytest.fixture(autouse=True)
+def support_is_open(monkeypatch):
+    """Human support hours depend on the developer's .env; these tests are about other behaviour."""
+    monkeypatch.setattr(transfers, "support_open", lambda now: True)
 
 
 def configure(monkeypatch):

@@ -1,0 +1,177 @@
+# Continuous integration for the TaskForce AI voice agent.
+#
+# - Runs on pull requests and on pushes to main. No deployment happens here.
+# - Needs NO production credentials: every job uses test-only values.
+# - Tests, lint, build and secret scanning are BLOCKING.
+#   Dependency audits are NON-BLOCKING for now (continue-on-error) and only report.
+# - Actions are pinned to full commit SHAs (the comment shows the release).
+# See docs/ci.md for how to read and fix a failed check.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Newer pushes to a pull request replace its older runs. Runs on main always finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Read-only by default. No job asks for more.
+permissions:
+  contents: read
+
+env:
+  UV_FROZEN: "1" # install exactly what uv.lock says; never re-resolve in CI
+
+jobs:
+  agent:
+    name: Agent (ruff + pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: agent/uv.lock
+      - run: uv python install 3.12
+      - run: uv sync --python 3.12 --group dev
+      - name: Lint
+        run: uv run ruff check .
+      - name: Tests (live tests are skipped because they need paid APIs)
+        run: uv run pytest tests -q
+        env:
+          # Test-only values. Nothing real is called: the tests use mocks.
+          RUN_LIVE_TESTS: "0"
+          ANTHROPIC_API_KEY: test-only-not-a-real-key
+          LIVEKIT_URL: ws://localhost:7880
+          LIVEKIT_API_KEY: test-only
+          LIVEKIT_API_SECRET: test-only-secret-not-real-0123456789
+
+  backend:
+    name: Backend (ruff + pytest + PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-test-only
+          POSTGRES_DB: taskforce_test # the tests require a name ending in "test"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d taskforce_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - run: uv python install 3.12
+      - run: uv sync --python 3.12 --group dev
+      - name: Lint
+        run: uv run ruff check .
+      - name: Tests
+        run: uv run pytest -q
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://ci:ci-test-only@localhost:5432/taskforce_test
+
+  frontend:
+    name: Frontend (eslint + tsc + tests + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      # Next generates the route types (such as LayoutProps) that tsc needs; a fresh checkout has none.
+      - run: npx next typegen
+      - run: npm run typecheck
+      - run: npm test
+      - name: Production build
+        run: npm run build
+        env:
+          # Placeholders so the build can run. They are not real credentials.
+          NEXT_TELEMETRY_DISABLED: "1"
+          AUTH_SECRET: test-only-not-a-real-secret-0123456789
+          AUTH_GOOGLE_ID: test-only
+          AUTH_GOOGLE_SECRET: test-only
+          LIVEKIT_URL: ws://localhost:7880
+          LIVEKIT_API_KEY: test-only
+          LIVEKIT_API_SECRET: test-only-secret-not-real-0123456789
+          AGENT_API_KEY: test-only-not-a-real-key
+          BACKEND_API_URL: http://localhost:8000
+          EMPLOYEE_EMAILS: employee@example.com
+
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan the full history, not only the latest commit
+          persist-credentials: false
+      # The open-source CLI, downloaded from the official release and verified
+      # against a pinned checksum. No license key is needed.
+      - name: Install gitleaks 8.30.1
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+      - name: Scan (redacted, secret values are never printed)
+        run: ./gitleaks git --redact --config .gitleaks.toml --no-banner --verbose
+
+  audit:
+    name: Dependency audit (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true # report only, for now. See docs/ci.md to make it blocking.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: pip-audit (agent)
+        continue-on-error: true
+        working-directory: agent
+        run: uvx pip-audit --requirement <(uv export --frozen --no-hashes --no-emit-project 2>/dev/null) --disable-pip --no-deps
+      - name: pip-audit (backend)
+        continue-on-error: true
+        working-directory: backend
+        run: uvx pip-audit --requirement <(uv export --frozen --no-hashes --no-emit-project 2>/dev/null) --disable-pip --no-deps
+      - name: npm audit (frontend)
+        continue-on-error: true
+        working-directory: frontend
+        run: npm audit --audit-level=low

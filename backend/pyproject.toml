@@ -15,3 +15,25 @@ dependencies = [
     "sentence-transformers>=6.3.0",
     "sqlalchemy>=2.1.8",
 ]
+
+[dependency-groups]
+dev = [
+    "pip-audit",
+    "pytest",
+    "ruff",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+extend-exclude = ["migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+# E501: line length is not enforced (no reformatting in this phase).
+# B008: FastAPI's Depends()/Query() in argument defaults is the framework's normal pattern.
+ignore = ["E501", "B008"]
