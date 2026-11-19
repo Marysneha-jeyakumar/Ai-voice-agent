@@ -1,6 +1,6 @@
 # Checks and continuous integration
 
-Every pull request and every push to `main` runs the workflow in
+Every pull request and every push to `main` or a `feature/**` branch runs the workflow in
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). It never deploys anything and needs no
 production credentials: the jobs use test-only values and mocks.
 

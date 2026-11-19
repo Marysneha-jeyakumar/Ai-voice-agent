@@ -1,6 +1,6 @@
 # Continuous integration for the TaskForce AI voice agent.
 #
-# - Runs on pull requests and on pushes to main. No deployment happens here.
+# - Runs on pull requests and on pushes to main and feature/** branches. No deployment happens here.
 # - Needs NO production credentials: every job uses test-only values.
 # - Tests, lint, build and secret scanning are BLOCKING.
 #   Dependency audits are NON-BLOCKING for now (continue-on-error) and only report.
@@ -11,7 +11,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "feature/**"]
 
 # Newer pushes to a pull request replace its older runs. Runs on main always finish.
 concurrency:
