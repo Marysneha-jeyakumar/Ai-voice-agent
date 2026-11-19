@@ -16,6 +16,7 @@ from livekit.agents import llm
 from test_lead_capture_tool import schema_problems
 
 import agent
+import booking_service
 
 KEY = "agent-key-for-tests-0123456789"
 CUSTOMER, LEAD = str(uuid.uuid4()), str(uuid.uuid4())
@@ -305,7 +306,7 @@ async def test_a_timeout_is_reported_as_possibly_booked_and_safe_to_retry(
 
     assistant = agent.Assistant()
     await save_details(assistant)
-    monkeypatch.setattr(agent, "BOOKING_TIMEOUT", httpx.Timeout(0.2))
+    monkeypatch.setattr(booking_service, "BOOKING_TIMEOUT", httpx.Timeout(0.2))
     backend.delay = 1.0
 
     result = await book(assistant)

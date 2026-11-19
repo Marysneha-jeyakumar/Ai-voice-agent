@@ -12,6 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import agent
+import knowledge_client
 
 URL = "KNOWLEDGE_API_URL"
 
@@ -108,7 +109,7 @@ async def test_slow_backend_times_out_quickly(monkeypatch):
 
     server = await serve(slow)
     monkeypatch.setenv(URL, str(server.make_url("")).rstrip("/"))
-    monkeypatch.setattr(agent, "KNOWLEDGE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(knowledge_client, "KNOWLEDGE_TIMEOUT_SECONDS", 0.2)
 
     try:
         loop = asyncio.get_running_loop()
@@ -151,7 +152,7 @@ async def test_trailing_slash_in_the_url_is_accepted(backend, monkeypatch):
 
 
 def test_the_url_is_never_hardcoded_in_the_agent():
-    source = Path(agent.__file__).read_text(encoding="utf-8")
+    source = "\n".join(p.read_text(encoding="utf-8") for p in Path(agent.__file__).parent.glob("*.py"))
 
     assert "localhost" not in source
     assert "127.0.0.1" not in source
@@ -185,8 +186,8 @@ def test_tools_and_models_are_registered_and_unchanged():
 
 
 def test_nothing_is_offered_that_the_assistant_cannot_do(monkeypatch):
-    monkeypatch.setattr(agent, "CAN_ARRANGE_DEMO", False)
-    monkeypatch.setattr(agent, "CAN_CONNECT_TO_TEAM", False)
+    monkeypatch.setattr(knowledge_client, "CAN_ARRANGE_DEMO", False)
+    monkeypatch.setattr(knowledge_client, "CAN_CONNECT_TO_TEAM", False)
 
     for message in (agent.no_match_message(), agent.unavailable_message()):
         assert "Do not guess" in message
@@ -217,8 +218,8 @@ def test_nothing_is_offered_that_the_assistant_cannot_do(monkeypatch):
 def test_offers_appear_only_when_the_capability_is_switched_on(
     monkeypatch, demo, team, expected
 ):
-    monkeypatch.setattr(agent, "CAN_ARRANGE_DEMO", demo)
-    monkeypatch.setattr(agent, "CAN_CONNECT_TO_TEAM", team)
+    monkeypatch.setattr(knowledge_client, "CAN_ARRANGE_DEMO", demo)
+    monkeypatch.setattr(knowledge_client, "CAN_CONNECT_TO_TEAM", team)
 
     assert expected in agent.no_match_message()
     assert expected in agent.Assistant().instructions

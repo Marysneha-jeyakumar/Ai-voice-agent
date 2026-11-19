@@ -15,6 +15,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import agent
+import booking_service
 import contact_confirmation as cc
 
 KEY = "agent-key-for-tests-0123456789"
@@ -1044,7 +1045,7 @@ async def test_nothing_is_shown_when_the_booking_did_not_happen(backend, monkeyp
     async def refused(base_url, api_key, payload, record=None):
         return agent.booking_guidance(409, {"error": "slot_unavailable"})
 
-    monkeypatch.setattr(agent, "post_booking", refused)
+    monkeypatch.setattr(booking_service, "post_booking", refused)
     result = await call.tool("book_demo_appointment", **BOOK)
 
     assert result.startswith("NOT BOOKED") and not [

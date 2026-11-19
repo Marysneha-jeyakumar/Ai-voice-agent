@@ -16,6 +16,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import agent
+import booking_service
+import call_summary
 import call_tracking
 from call_tracking import CallTracker, create_tracker
 
@@ -152,7 +154,7 @@ def claude(monkeypatch):
         None,
         0.0,
     )
-    monkeypatch.setattr(call_tracking, "AsyncAnthropic", FakeClaude)
+    monkeypatch.setattr(call_summary, "AsyncAnthropic", FakeClaude)
     return FakeClaude
 
 
@@ -414,7 +416,7 @@ async def test_a_failed_booking_is_not_linked(backend, monkeypatch):
     async def refused(base_url, api_key, payload, record=None):
         return agent.booking_guidance(409, {"error": "slot_unavailable"})
 
-    monkeypatch.setattr(agent, "post_booking", refused)
+    monkeypatch.setattr(booking_service, "post_booking", refused)
     result = await next(t for t in assistant.tools if t.id == "book_demo_appointment")(
         None,
         requested_date="2026-11-17",

@@ -15,6 +15,7 @@ from aiohttp.test_utils import TestServer
 from test_lead_capture_tool import schema_problems
 
 import agent
+import booking_service
 
 KEY = "agent-key-for-tests-0123456789"
 URL = "/api/calendar/availability"
@@ -193,7 +194,7 @@ async def test_a_failed_check_offers_no_times_and_says_nothing_technical(
 
 
 async def test_a_timeout_offers_no_times(backend, monkeypatch):
-    monkeypatch.setattr(agent, "AVAILABILITY_TIMEOUT", httpx.Timeout(0.2))
+    monkeypatch.setattr(booking_service, "AVAILABILITY_TIMEOUT", httpx.Timeout(0.2))
     backend.delay = 1.0
 
     assert no_times_were_offered(await check())
@@ -308,8 +309,9 @@ def test_the_tool_schema_is_valid_for_claude():
 
 
 def test_the_tool_only_reads_the_availability_endpoint():
-    source = (agent.Path(agent.__file__)).read_text(encoding="utf-8")
+    folder = agent.Path(agent.__file__).parent
+    everything = "\n".join(p.read_text(encoding="utf-8") for p in folder.glob("*.py"))
 
-    assert source.count('"/api/calendar/availability"') == 1
+    assert (folder / "booking_service.py").read_text(encoding="utf-8").count('"/api/calendar/availability"') == 1
     for forbidden in ("/events", "conferenceData", "googleapis"):
-        assert forbidden not in source
+        assert forbidden not in everything

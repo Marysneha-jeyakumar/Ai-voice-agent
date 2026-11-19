@@ -18,6 +18,7 @@ from aiohttp.test_utils import TestServer
 from livekit.agents.llm import utils as llm_utils
 
 import agent
+import lead_service
 
 KEY = "agent-key-for-tests-0123456789"
 URL = "/api/leads/capture"
@@ -416,7 +417,7 @@ async def test_a_rejected_key_is_reported_as_unavailable_and_logged_without_the_
 async def test_a_slow_backend_is_reported_as_unconfirmed_and_safe_to_retry(backend, monkeypatch):
     import httpx
 
-    monkeypatch.setattr(agent, "LEAD_TIMEOUT", httpx.Timeout(0.3))
+    monkeypatch.setattr(lead_service, "LEAD_TIMEOUT", httpx.Timeout(0.3))
     backend.delay = 1.0
 
     result = await capture(agent.Assistant())
@@ -600,7 +601,7 @@ def test_the_voice_pipeline_is_untouched():
 
 
 def test_no_database_is_touched_by_the_agent():
-    source = Path(agent.__file__).read_text(encoding="utf-8").lower()
+    source = "\n".join(p.read_text(encoding="utf-8") for p in Path(agent.__file__).parent.glob("*.py")).lower()
 
     for forbidden in ("psycopg", "sqlalchemy", "asyncpg", "postgresql://"):
         assert forbidden not in source

@@ -23,13 +23,14 @@ used to look anyone up.
 import asyncio
 import json
 import logging
-import os
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from livekit import rtc
+
+from backend_config import agent_api_key, backend_api_url
 
 logger = logging.getLogger("taskforce-ai-agent")
 
@@ -157,9 +158,8 @@ class ContactSession:
 
     @staticmethod
     def _backend() -> tuple[str, str] | None:
-        url = os.getenv("BACKEND_API_URL", "").strip().rstrip("/")
-        key = os.getenv("AGENT_API_KEY", "").strip()
-        return (url, key) if url.startswith(("http://", "https://")) and key else None
+        url, key = backend_api_url(), agent_api_key()
+        return (url, key) if url and key else None
 
     async def _call(
         self,
