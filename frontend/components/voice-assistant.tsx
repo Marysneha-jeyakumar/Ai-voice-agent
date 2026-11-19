@@ -20,6 +20,16 @@ import {
   parseLanguageReply,
   type LanguageCode,
 } from "@/lib/language";
+import {
+  TRANSFER_CANCEL_METHOD,
+  TRANSFER_STATUS_METHOD,
+  TRANSFER_TEXT,
+  canCancel,
+  humanActive,
+  isEmployee,
+  parseTransferState,
+  type TransferState,
+} from "@/lib/transfer-status";
 import { parseBookingPayload, parseShowPayload, parseSubmitReply, type BookingPayload, type FormErrors, type ShowPayload } from "@/lib/contact";
 
 // The browser's own (WebRTC) audio processing for the customer's microphone, set explicitly on the one
@@ -50,10 +60,13 @@ export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }:
   const [session, setSession] = useState<CallSession | null>(null);
   // The real booking result sent by the assistant. It stays on screen after the call ends.
   const [booking, setBooking] = useState<BookingPayload | null>(null);
+  // True once a team member was on this call, so the end-of-call message can say so.
+  const [hadTeamMember, setHadTeamMember] = useState(false);
 
   async function start() {
     setError(null);
     setBooking(null);
+    setHadTeamMember(false);
     setPhase("starting");
 
     try {
@@ -106,7 +119,7 @@ export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }:
           onMediaDeviceFailure={() => end("The microphone stopped working. Check it and start again.")}
         >
           <RoomAudioRenderer />
-          <CallPanel language={language} onLanguage={setLanguage} onEnd={end} showTechnicalHints={showTechnicalHints} onBooking={(b) => setBooking({ ...b, signed_in: signedIn || b.signed_in })} />
+          <CallPanel language={language} onLanguage={setLanguage} onTeamMember={() => setHadTeamMember(true)} onEnd={end} showTechnicalHints={showTechnicalHints} onBooking={(b) => setBooking({ ...b, signed_in: signedIn || b.signed_in })} />
         </LiveKitRoom>
       ) : (
         <div className="grid gap-4">
@@ -127,7 +140,7 @@ export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }:
               <Phone className="size-4" aria-hidden /> {phase === "ended" ? "Start a new call" : "Start call"}
             </Button>
           </div>
-          {phase === "ended" && !error && <p role="status" className="text-sm text-slate-600">The call has ended. Thank you for talking to us.</p>}
+          {phase === "ended" && !error && <p role="status" className="text-sm text-slate-600">{hadTeamMember ? "The call with the team member has ended. Thank you for calling TaskForce AI." : "The call has ended. Thank you for talking to us."}</p>}
         </div>
       )}
     </Card>
@@ -136,7 +149,7 @@ export function VoiceAssistant({ signedIn = false, showTechnicalHints = false }:
   );
 }
 
-function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints }: { language: LanguageCode; onLanguage: (code: LanguageCode) => void; onEnd: (message?: string) => void; onBooking: (booking: BookingPayload) => void; showTechnicalHints: boolean }) {
+function CallPanel({ language, onLanguage, onTeamMember, onEnd, onBooking, showTechnicalHints }: { language: LanguageCode; onLanguage: (code: LanguageCode) => void; onTeamMember: () => void; onEnd: (message?: string) => void; onBooking: (booking: BookingPayload) => void; showTechnicalHints: boolean }) {
   const room = useRoomContext();
   const connection = useConnectionState();
   const { state } = useVoiceAssistant();
@@ -167,6 +180,45 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
     bookingCallback.current = onBooking;
     languageCallback.current = onLanguage;
   });
+
+  // A team member being requested or on the call. Announced by the assistant; once it has left, the
+  // team member's own presence in the room keeps this accurate, so nothing here depends on the assistant.
+  const [transferState, setTransferState] = useState<TransferState | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const transferCallback = useRef<(state: TransferState | null) => void>(() => {});
+  const stateRef = useRef<TransferState | null>(null);
+  useEffect(() => {
+    transferCallback.current = setTransferState;
+    stateRef.current = transferState;
+  }, [transferState]);
+  const onHuman = humanActive(transferState);
+  useEffect(() => {
+    if (transferState === "connected") onTeamMember();
+  }, [transferState, onTeamMember]);
+
+  async function cancelTransfer() {
+    const agent = [...room.remoteParticipants.values()].find((participant) => participant.kind === ParticipantKind.AGENT);
+    if (!agent || cancelling) return;
+    setCancelling(true);
+    try {
+      await room.localParticipant.performRpc({ destinationIdentity: agent.identity, method: TRANSFER_CANCEL_METHOD, payload: "{}", responseTimeout: 8000 });
+    } catch {
+      /* the status line shows what really happened */
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  // The team member leaving ends the human call on this screen; the customer's own call controls stay.
+  useEffect(() => {
+    const left = (participant: { identity: string }) => {
+      if (isEmployee(participant.identity) && stateRef.current === "connected") transferCallback.current("ended");
+    };
+    room.on("participantDisconnected", left);
+    return () => {
+      room.off("participantDisconnected", left);
+    };
+  }, [room]);
 
   // The selector shows a language only after the assistant has confirmed it is really using it.
   const [pendingLanguage, setPendingLanguage] = useState<LanguageCode | null>(null);
@@ -228,6 +280,12 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
       languageCallback.current(code);
       return JSON.stringify({ ok: true });
     });
+    me.registerRpcMethod(TRANSFER_STATUS_METHOD, async (data) => {
+      const state = fromAgent(data.callerIdentity) ? parseTransferState(data.payload) : null;
+      if (!state) return no;
+      transferCallback.current(state);
+      return JSON.stringify({ ok: true });
+    });
     me.registerRpcMethod("booking.show", async (data) => {
       const payload = fromAgent(data.callerIdentity) ? parseBookingPayload(data.payload) : null;
       if (!payload) return no;
@@ -236,7 +294,7 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
     });
 
     return () => {
-      for (const method of ["contact.show", "contact.close", "booking.show", LANGUAGE_CHANGED_METHOD]) me.unregisterRpcMethod(method);
+      for (const method of ["contact.show", "contact.close", "booking.show", LANGUAGE_CHANGED_METHOD, TRANSFER_STATUS_METHOD]) me.unregisterRpcMethod(method);
     };
   }, [room]);
 
@@ -289,7 +347,7 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
 
   // While the assistant has not joined yet: ring, and give up after 25 seconds with a clear message.
   const [ringOn, setRingOn] = useState(true);
-  const ringing = shouldRing({ agentState: state, enabled: ringOn, waitedSeconds: waited });
+  const ringing = !onHuman && shouldRing({ agentState: state, enabled: ringOn, waitedSeconds: waited });
 
   useEffect(() => {
     if (!ringing) return;
@@ -299,12 +357,14 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
   }, [ringing]);
 
   useEffect(() => {
-    if (waitExpired(state, waited)) onEnd(assistantUnavailableMessage(showTechnicalHints));
-  }, [state, waited, onEnd, showTechnicalHints]);
+    // After a handoff the assistant is meant to be gone: that must not end the customer's call.
+    if (!onHuman && waitExpired(state, waited)) onEnd(assistantUnavailableMessage(showTechnicalHints));
+  }, [state, waited, onEnd, showTechnicalHints, onHuman]);
 
   const connecting = connection !== ConnectionState.Connected;
   const label = connecting
     ? "Connecting..."
+    : onHuman ? (transferState === "connected" ? "Talking to a team member" : "Team member call ended")
     : state === "listening" ? "Listening"
     : state === "thinking" ? "Thinking"
     : state === "speaking" ? "Speaking"
@@ -330,6 +390,18 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
         ))}
       </div>
 
+      {transferState && (
+        <div role="status" aria-live="polite" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-brand/30 bg-brand/5 px-3 py-2 text-sm text-slate-800">
+          <span>{TRANSFER_TEXT[transferState]}</span>
+          {canCancel(transferState) && (
+            <Button variant="secondary" onClick={() => void cancelTransfer()} disabled={cancelling}>
+              Cancel request
+            </Button>
+          )}
+        </div>
+      )}
+
+      {!onHuman && (
       <div>
         <p className="mb-1.5 text-sm font-medium text-slate-700">Language</p>
         <div role="group" aria-label="Conversation language" className="flex flex-wrap gap-2">
@@ -348,6 +420,7 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
         </div>
         {languageError && <p role="alert" className="mt-1.5 text-sm text-amber-800">{languageError}</p>}
       </div>
+      )}
 
       {request && <ContactConfirmation key={request.confirmation_id} request={request} onConfirm={confirmContact} onCancel={() => void cancelContact()} />}
 
@@ -367,6 +440,7 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
         )}
       </div>
 
+      {!onHuman && (
       <div aria-live="polite" className="max-h-56 overflow-y-auto rounded-lg border border-slate-200 p-3 text-sm">
         {captions.length === 0 ? (
           <p className="text-slate-500">Captions will appear here.</p>
@@ -379,6 +453,7 @@ function CallPanel({ language, onLanguage, onEnd, onBooking, showTechnicalHints 
           ))
         )}
       </div>
+      )}
     </div>
   );
 }

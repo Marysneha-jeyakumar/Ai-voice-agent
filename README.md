@@ -944,3 +944,80 @@ LiveKit token for employees and no AI tool that creates requests yet (phase 2).
   To test locally outside office hours, put this in your own `backend/.env` (development only):
   `HUMAN_SUPPORT_DAYS=Mon,Tue,Wed,Thu,Fri,Sat,Sun`, `HUMAN_SUPPORT_START=00:00`, `HUMAN_SUPPORT_END=23:59`.
 - **Apply:** `cd backend && uv run alembic upgrade head`, then restart the backend.
+
+## Human transfer, phase 2 (talking to a team member)
+
+No new migration. `human_transfer_requests` is the record of human assistance; the call keeps its business outcome.
+
+1. The customer asks for a person: the assistant calls `request_human_assistance` (does not wait) and keeps
+   talking. The customer's screen shows the state and a **Cancel request** button.
+2. An employee accepts (phase 1), presses **Join call**, allows the microphone, and the website server issues a
+   token for that one room only (microphone audio only, no data or admin rights, no assistant dispatch, life
+   limited by the connection deadline, never more than 2 minutes). LiveKit cannot revoke a token, so the agent
+   also removes any `employee-*` participant who should not be in the room.
+3. The server asks LiveKit whether that employee is in the room, active, publishing a microphone, with the
+   customer present, and only then marks the transfer `connected`. The agent checks the same before leaving.
+4. The assistant saves its permitted summary, announces the handoff in the customer's language, stops
+   listening, closes its session and leaves **without deleting the room**. Nothing starts another assistant.
+5. The call record stays `in_progress` (the backend ignores the assistant's finishing status while a human is
+   connected) and is finished once, when the employee ends the call or sees the customer leave.
+
+Recovery: ending the call is the normal path; if an employee's heartbeat stops for 60 s a connected transfer is
+failed and the call is closed. That check runs when the transfer API is used, so it may happen later than 60 s
+if there is no traffic (there is no scheduler). The assistant's audio input is bound to the customer, so the
+team member's voice never reaches speech recognition. Human conversations are not recorded or transcribed.
+Employee resolution notes and callback fallback are phase 3.
+
+### Human transfer: ending LiveKit access from the backend
+
+The backend (not only the agent) now removes a team member from the customer's room and **revokes their token**
+whenever a transfer that had an employee is closed (completed, cancelled, failed, timed out), through LiveKit
+Cloud's `RemoveParticipant` with an explicit `revoke_token_ts` (Unix seconds, the moment that transfer ended).
+When a human conversation really took place and the call is over (the employee or customer ended it, or the
+employee was lost), it also closes the room and revokes the customer's cached token so the room cannot be
+recreated. Before a successful handoff the customer's AI conversation is never closed.
+
+- **Setup:** put `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` (the same values as in
+  `agent/.env.local` / `frontend/.env.local`) into `backend/.env`, then restart the backend. Leave them empty to
+  turn this cleanup off (transfers still close in the database and a warning is logged).
+- **Remembered in the database (migration 0010):** a closed transfer with an employee is first marked
+  `pending` with the operations still needed (`employee`, `room`, `customer`), then attempted; an operation is
+  removed only when LiveKit confirmed it and `completed` is set only when none remain. A restart loses nothing.
+  Retries use back-off (15 s up to 15 min) with a short lease so passes do not repeat each other, and there is no
+  12-minute cut-off any more; after 200 attempts a transfer is marked `abandoned` and logged as an error. Only
+  the operation name and a short reason are stored, never credentials or provider text. It runs when the
+  transfer or call APIs are used, so with no API traffic cleanup can still be delayed (there is no scheduler).
+- **Revocation time:** `revoke_token_ts` is Unix seconds and must be within 60 s of LiveKit's clock, so it is
+  computed when each call is made (never from when the transfer ended); a rejection caused by a skewed local
+  clock is retried once with LiveKit's own time. Only LiveKit's own "not found" counts as done.
+- **Newer assignments are safe:** a team member joins with an identity unique to the TRANSFER
+  (`employee-<transfer id>`), so revoking an old transfer's access, however late, cannot touch the same
+  employee's newer assignment.
+
+## Human transfer, phase 3 (follow-up, notes, history)
+
+Migration 0011 adds five nullable resolution columns to `human_transfer_requests` (nothing is invented for older
+rows). Otherwise Phase 3 reuses existing models.
+
+- **Follow-up offer:** when a team member cannot be reached (nobody available, outside hours, nobody accepts,
+  everyone declines, the employee fails to connect), the assistant is told to offer ONCE, in the customer's current
+  language, to arrange a follow-up. It never offers after a cancel, after a successful handoff, or after the customer
+  declined (`decline_follow_up`). If they agree the existing flow is used: contact confirmation on screen,
+  explicit permission, then `capture_customer_lead` with `follow_up_requested` (dedup and idempotency unchanged).
+  It is saved only when the backend says so; no time is promised. An email-only contact is an email follow-up; a
+  telephone callback needs a phone number (an instruction to the assistant, not a database rule). The preferred
+  contact method and the reason go into the lead's enquiry notes; the call reference and transfer are found
+  through the call linked to the lead.
+- **Employee notes:** the assigned employee only (checked by the backend) can save a resolution status, a short
+  summary and a next action, optionally, after the call. They are human-authored, update one record, and never
+  change the AI summary, the call outcome or the call.
+- **Call History:** each call is still one row. "AI + Human" appears only after a real connection; a failed request
+  shows "AI only (human requested)". Details list every attempt from `human_transfer_requests`.
+- **Durations** (derived, not stored): total call time; call start to team member connected; requested to
+  connected (this wait overlaps the assistant's conversation and is never added to it); accepted to connected;
+  connected to end. The moment the assistant left is not recorded, so no exact "AI duration" is shown. Missing or
+  impossible times show "Not available".
+- **Cleanup indicator:** "Call cleanup pending." or "Call cleanup requires technical attention." only; no LiveKit
+  detail or error text leaves the backend.
+- **Apply:** `cd backend && uv run alembic upgrade head`, then restart the backend and the agent.
+- The full list of outstanding manual tests is in `docs/manual-acceptance.md`.

@@ -269,6 +269,8 @@ class CallTracker:
         self.appointment_id: str | None = None
         self.summary_declined = False
         self.ended_by_customer = False
+        # True once a team member took over: the AI's session closing must NOT finish the call.
+        self.handoff = False
         self._lines: list[str] = []
         self._chars = 0
         self._user_lines = 0
@@ -434,6 +436,14 @@ class CallTracker:
 
     # ---- the end of the call ------------------------------------------------------------------
 
+    def finalize_for_handoff(self) -> "asyncio.Task":
+        """The assistant is about to leave because a team member took over. Save what the AI has
+        (links, language, the permitted summary) but leave the call open: it ends when the human
+        conversation does. Later close and shutdown callbacks reuse this same task."""
+
+        self.handoff = True
+        return self.finalize("completed")
+
     def user_ended_call(self) -> None:
         """The customer pressed End call on the website (a data message sent just before they
         left). Without it a hang-up is recorded only as the participant leaving."""
@@ -460,15 +470,19 @@ class CallTracker:
                 await asyncio.wait(self._pending, timeout=3)
 
             ended = datetime.now(UTC).isoformat()
-            # Metadata first: it is saved even if the summary then fails or is cut short.
+            # Metadata first: it is saved even if the summary then fails or is cut short. After a
+            # handoff no status or end time is sent: the human conversation finishes the call.
+            finishing = {} if self.handoff else {"status": status, "ended_at": ended, "end_reason": end_reason or "unknown"}
             await self._patch(
-                status=status,
-                ended_at=ended,
-                end_reason=end_reason or "unknown",
+                **finishing,
                 user_turn_count=self._meaningful_turns,
                 language=self.language,
                 **self._links(),
             )
+
+            if self._meaningful_turns == 0 and self.handoff:
+                await self._patch(summary_status="skipped")
+                return
 
             if self._meaningful_turns == 0:
                 # Nobody said anything meaningful: a fixed summary, no Claude request.

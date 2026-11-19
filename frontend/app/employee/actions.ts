@@ -4,6 +4,9 @@ import { revalidatePath } from "next/cache";
 
 import { UUID_PATTERN } from "@/lib/access";
 import { backend, BackendError } from "@/lib/backend";
+import { createEmployeeToken } from "@/lib/livekit-token";
+import { liveKitCredentials, roomLookup } from "@/lib/livekit-admin";
+import { READY_MESSAGES, verifyEmployeeReady } from "@/lib/room-check";
 import { getSession, requireEmployee } from "@/lib/session";
 import {
   ACCEPTED_MESSAGE,
@@ -176,6 +179,120 @@ export async function declineTransfer(transferId: string): Promise<TransferActio
   try {
     await backend("POST", `/api/transfers/${transferId}/decline`, { body: { employee_id: employeeId }, timeoutMs: 10_000 });
     return { ok: true, message: "Declined." };
+  } catch (error) {
+    return refused(error);
+  }
+}
+
+// ---- joining the customer's call (human transfer, phase 2) ---------------------------------------------------------------
+//
+// The token is issued here, after the role is re-checked and the backend confirms THIS employee holds the
+// accepted request, it has not expired or been cancelled, and the customer's call is still running.
+
+export interface JoinResult {
+  ok: boolean;
+  message: string;
+  code?: string;
+  token?: string;
+  serverUrl?: string;
+  callReference?: string;
+}
+
+interface JoinAnswer {
+  room: string;
+  customer_identity: string;
+  seconds_left: number;
+  transfer: { call_reference: string };
+}
+
+export async function joinHumanCall(transferId: string): Promise<JoinResult> {
+  await requireEmployee();
+  const employeeId = await sessionEmployeeId();
+  if (!employeeId) return NO_ACCOUNT;
+  if (!UUID_PATTERN.test(transferId)) return { ok: false, message: "Unknown request." };
+  const credentials = liveKitCredentials();
+  if (!credentials) return { ok: false, message: "Voice calls are not set up on this server." };
+
+  try {
+    const join = await backend<JoinAnswer>("POST", `/api/transfers/${transferId}/join`, { body: { employee_id: employeeId }, timeoutMs: 10_000 });
+    const token = await createEmployeeToken(credentials, { room: join.room, transferId, secondsLeft: join.seconds_left });
+    return { ok: true, message: "", token, serverUrl: credentials.serverUrl, callReference: join.transfer.call_reference };
+  } catch (error) {
+    return refused(error);
+  }
+}
+
+/**
+ * The employee's browser says it is in the call. The server does not take its word for it: it asks LiveKit
+ * whether the employee is really in the customer's room, active, publishing a microphone, with the customer
+ * still there. Only then does the backend mark the transfer connected.
+ */
+export async function confirmHumanReady(transferId: string): Promise<TransferActionResult> {
+  await requireEmployee();
+  const employeeId = await sessionEmployeeId();
+  if (!employeeId) return NO_ACCOUNT;
+  if (!UUID_PATTERN.test(transferId)) return { ok: false, message: "Unknown request." };
+  const lookup = roomLookup();
+  if (!lookup) return { ok: false, message: "Voice calls are not set up on this server." };
+
+  try {
+    const join = await backend<JoinAnswer>("POST", `/api/transfers/${transferId}/join`, { body: { employee_id: employeeId }, timeoutMs: 10_000 });
+    const ready = await verifyEmployeeReady(lookup, join.room, `employee-${transferId}`, join.customer_identity);
+    if (!ready.ok) return { ok: false, code: ready.reason, message: READY_MESSAGES[ready.reason] };
+    await backend("POST", `/api/transfers/${transferId}/connected`, { body: { employee_id: employeeId }, timeoutMs: 10_000 });
+    return { ok: true, message: "" };
+  } catch (error) {
+    if (error instanceof BackendError && error.code === "already_connected") return { ok: true, message: "" };
+    if (error instanceof BackendError && error.status >= 500) return { ok: false, message: "The call could not be confirmed. Please try again." };
+    if (error instanceof BackendError) return { ok: false, code: error.code, message: error.message };
+    return { ok: false, message: "The call could not be confirmed. Please try again." };
+  }
+}
+
+const RESOLUTION_STATUSES = ["resolved", "follow_up_required", "unresolved"];
+
+/**
+ * The assigned employee's own notes after a human conversation. Optional, repeatable, and separate from the
+ * AI summary and the call's outcome. The employee id is the verified session user; the backend checks that
+ * this employee really took the call.
+ */
+export async function saveResolution(_previous: ActionState, formData: FormData): Promise<ActionState> {
+  await requireEmployee();
+  const employeeId = await sessionEmployeeId();
+  if (!employeeId) return { ok: false, message: "Your account is not linked yet. Sign out and sign in again." };
+
+  const transferId = String(formData.get("transfer_id") ?? "");
+  const status = String(formData.get("status") ?? "");
+  const summary = String(formData.get("summary") ?? "");
+  const nextAction = String(formData.get("next_action") ?? "");
+
+  if (!UUID_PATTERN.test(transferId)) return { ok: false, message: "Unknown call." };
+  if (!RESOLUTION_STATUSES.includes(status)) return { ok: false, message: "Choose how the call ended." };
+  if (summary.length > 2000) return { ok: false, message: "The summary is too long (2000 characters at most)." };
+  if (nextAction.length > 500) return { ok: false, message: "The next action is too long (500 characters at most)." };
+
+  try {
+    await backend("PUT", `/api/transfers/${transferId}/resolution`, {
+      body: { employee_id: employeeId, status, summary, next_action: nextAction },
+    });
+  } catch (error) {
+    return failure(error);
+  }
+
+  revalidatePath("/employee", "layout");
+  return { ok: true, message: "Saved." };
+}
+
+export async function endHumanCall(transferId: string, reason: "employee_ended" | "customer_left"): Promise<TransferActionResult> {
+  await requireEmployee();
+  const employeeId = await sessionEmployeeId();
+  if (!employeeId) return NO_ACCOUNT;
+  if (!UUID_PATTERN.test(transferId)) return { ok: false, message: "Unknown request." };
+  if (reason !== "employee_ended" && reason !== "customer_left") return { ok: false, message: "Unknown reason." };
+
+  try {
+    await backend("POST", `/api/transfers/${transferId}/complete`, { body: { employee_id: employeeId, reason }, timeoutMs: 10_000 });
+    return { ok: true, message: "" };
   } catch (error) {
     return refused(error);
   }

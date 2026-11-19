@@ -554,6 +554,15 @@ class HumanTransferRequest(Base):
     cleanup_next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # What went wrong, in words with no credentials and no provider text.
     cleanup_error: Mapped[str | None] = mapped_column(String(200))
+    # The assigned employee's own resolution note after a human conversation (human-authored, separate from
+    # the AI summary and the call's business outcome). NULL until an employee saves one.
+    resolution_status: Mapped[str | None] = mapped_column(String(20))
+    resolution_summary: Mapped[str | None] = mapped_column(Text)
+    resolution_next_action: Mapped[str | None] = mapped_column(String(500))
+    resolution_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    resolution_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now()
     )
@@ -569,6 +578,14 @@ class HumanTransferRequest(Base):
         CheckConstraint(
             _one_of("cleanup_status", ("none", "pending", "completed", "abandoned")),
             name="cleanup_status_valid",
+        ),
+        CheckConstraint(
+            "resolution_status IS NULL OR resolution_status IN ('resolved', 'follow_up_required', 'unresolved')",
+            name="resolution_status_valid",
+        ),
+        CheckConstraint(
+            "resolution_summary IS NULL OR length(resolution_summary) <= 2000",
+            name="resolution_summary_length",
         ),
         Index("ix_human_transfer_requests_cleanup", "cleanup_status", "cleanup_next_attempt_at"),
         CheckConstraint(

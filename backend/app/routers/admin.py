@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.db.models import Appointment, CallRecord, Customer, Lead
+from app.db.models import Appointment, CallRecord, Customer, HumanTransferRequest, Lead
 from app.db.session import get_session
 from app.errors import ApiError
 from app.routers.leads import SafeValidationRoute
@@ -143,6 +143,17 @@ class AppointmentList(BaseModel):
     items: list[AppointmentItem]
 
 
+class HumanTransferInfo(BaseModel):
+    """The latest request for a team member on this enquiry's call (the follow-up offered when nobody could
+    be connected is the lead itself, linked to that call)."""
+
+    transfer_id: uuid.UUID
+    status: str
+    reason: str
+    requested_at: datetime
+    call_reference: str
+
+
 class LatestCall(BaseModel):
     call_id: uuid.UUID
     started_at: datetime
@@ -164,6 +175,7 @@ class LeadDetail(LeadItem):
     employee_notes: str | None
     appointment: AppointmentItem | None
     latest_call: LatestCall | None
+    human_transfer: HumanTransferInfo | None = None
 
 
 class LeadDetailResponse(BaseModel):
@@ -340,6 +352,17 @@ def _detail(session: Session, lead_id: uuid.UUID) -> LeadDetail:
         .limit(1)
     )
 
+    transfer = (
+        session.scalar(
+            select(HumanTransferRequest)
+            .where(HumanTransferRequest.call_id == call.id)
+            .order_by(HumanTransferRequest.requested_at.desc())
+            .limit(1)
+        )
+        if call
+        else None
+    )
+
     base = _lead_item(lead, customer, booked)
     return LeadDetail(
         **base.model_dump(),
@@ -352,6 +375,17 @@ def _detail(session: Session, lead_id: uuid.UUID) -> LeadDetail:
         appointment=_appointment_item(appointment, customer, lead)
         if appointment
         else None,
+        human_transfer=(
+            HumanTransferInfo(
+                transfer_id=transfer.id,
+                status=transfer.status,
+                reason=transfer.reason,
+                requested_at=transfer.requested_at,
+                call_reference=f"CALL-{call.call_number:06d}",
+            )
+            if transfer and call
+            else None
+        ),
         latest_call=(
             LatestCall(
                 call_id=call.id,

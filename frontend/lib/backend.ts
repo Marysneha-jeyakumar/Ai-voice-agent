@@ -34,7 +34,7 @@ function config(): { url: string; key: string } {
 }
 
 export async function backend<T>(
-  method: "GET" | "POST" | "PATCH",
+  method: "GET" | "POST" | "PATCH" | "PUT",
   path: string,
   options: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; timeoutMs?: number } = {},
 ): Promise<T> {
@@ -147,6 +147,7 @@ export interface LeadDetail extends LeadItem {
   follow_up_requested: boolean;
   employee_notes: string | null;
   appointment: AppointmentItem | null;
+  human_transfer: { transfer_id: string; status: string; reason: string; requested_at: string; call_reference: string } | null;
   latest_call: {
     call_id: string;
     started_at: string;
@@ -195,6 +196,39 @@ export interface CallItem {
   next_action: string | null;
   status: string;
   summary_status: string;
+  handling_type: "ai_only" | "ai_human";
+  human_requested: boolean;
+  human: { attempts: TransferAttempt[]; durations: CallDurations } | null;
+}
+
+export interface TransferAttempt {
+  transfer_id: string;
+  status: string;
+  reason: string;
+  handoff_summary: string | null;
+  requested_at: string;
+  accepted_at: string | null;
+  connected_at: string | null;
+  ended_at: string | null;
+  failure_reason: string | null;
+  assigned_employee_id: string | null;
+  assigned_employee_name: string | null;
+  resolution_status: string | null;
+  resolution_summary: string | null;
+  resolution_next_action: string | null;
+  resolution_by_name: string | null;
+  resolution_at: string | null;
+  /** A small operational note only ("Call cleanup pending."), never infrastructure detail. */
+  cleanup_notice: string | null;
+}
+
+export interface CallDurations {
+  total_seconds: number | null;
+  time_to_human_seconds: number | null;
+  transfer_wait_seconds: number | null;
+  employee_connection_seconds: number | null;
+  human_conversation_seconds: number | null;
+  timeline: { label: string; seconds: number }[];
 }
 
 export interface CallStats {

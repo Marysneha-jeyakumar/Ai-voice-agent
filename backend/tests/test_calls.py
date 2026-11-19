@@ -461,6 +461,9 @@ def test_a_call_can_be_read_and_has_no_transcript_fields(client):
         "next_action",
         "status",
         "summary_status",
+        "handling_type",
+        "human_requested",
+        "human",
         "created_at",
         "updated_at",
     }

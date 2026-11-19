@@ -27,11 +27,12 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import transfers
+from app import call_timeline, transfers
 from app.db.models import (
     Appointment,
     CallRecord,
     Customer,
+    HumanTransferRequest,
     Lead,
     User,
 )
@@ -142,6 +143,42 @@ class UpdateRequest(BaseModel):
         return value or None
 
 
+class TransferSummary(BaseModel):
+    """One human-assistance attempt on a call (human_transfer_requests is the authoritative record)."""
+
+    transfer_id: uuid.UUID
+    status: str
+    reason: str
+    handoff_summary: str | None
+    requested_at: datetime
+    accepted_at: datetime | None
+    connected_at: datetime | None
+    ended_at: datetime | None
+    failure_reason: str | None
+    assigned_employee_id: uuid.UUID | None  # for the website server's own checks; never shown as an id
+    assigned_employee_name: str | None
+    resolution_status: str | None
+    resolution_summary: str | None
+    resolution_next_action: str | None
+    resolution_by_name: str | None
+    resolution_at: datetime | None
+    # A small operational indicator only: never LiveKit details, errors or credentials.
+    cleanup_notice: str | None
+
+
+class HumanDetails(BaseModel):
+    attempts: list[TransferSummary]
+    durations: dict[str, Any]
+
+
+def cleanup_notice(transfer: HumanTransferRequest) -> str | None:
+    if transfer.cleanup_status == "abandoned":
+        return "Call cleanup requires technical attention."
+    if transfer.cleanup_status == "pending":
+        return "Call cleanup pending."
+    return None
+
+
 class CallOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -186,6 +223,10 @@ class CallOut(BaseModel):
     next_action: str | None
     status: str
     summary_status: str
+    # AI only, or AI + Human: only an actual human connection counts, never a request that failed.
+    handling_type: str = "ai_only"
+    human_requested: bool = False
+    human: HumanDetails | None = None  # the single-call view only
     created_at: datetime
     updated_at: datetime
 
@@ -279,7 +320,7 @@ def _connect_if_waiting(session: Session, call: CallRecord, body: StartRequest) 
 # ---- update ----------------------------------------------------------------------------------
 
 
-def _out(session: Session, calls: list[CallRecord]) -> list[CallOut]:
+def _out(session: Session, calls: list[CallRecord], *, detail: bool = False) -> list[CallOut]:
     """The API shape. Related records are looked up in bulk and are all optional, so a call with
     no customer, lead, appointment or account (an anonymous or failed call) is returned as is."""
 
@@ -303,9 +344,58 @@ def _out(session: Session, calls: list[CallRecord]) -> list[CallOut]:
         Appointment.meet_url,
     )
 
+    transfers_by_call: dict[uuid.UUID, list[HumanTransferRequest]] = {}
+    if calls:
+        for transfer in session.scalars(
+            select(HumanTransferRequest)
+            .where(HumanTransferRequest.call_id.in_([c.id for c in calls]))
+            .order_by(HumanTransferRequest.requested_at)
+        ):
+            transfers_by_call.setdefault(transfer.call_id, []).append(transfer)
+    people = lookup(
+        User,
+        {t.assigned_employee_id for ts in transfers_by_call.values() for t in ts}
+        | {t.resolution_by for ts in transfers_by_call.values() for t in ts},
+        User.name,
+        User.email,
+    ) if detail and transfers_by_call else {}
+
+    def who(user_id):
+        name, email = people.get(user_id, (None, None))
+        return name or email
+
     outputs = []
     for call in calls:
         item = CallOut.model_validate(call)
+        attempts = transfers_by_call.get(call.id, [])
+        item.human_requested = bool(attempts)
+        item.handling_type = "ai_human" if call_timeline.human_connection(attempts) else "ai_only"
+        if detail:
+            item.human = HumanDetails(
+                attempts=[
+                    TransferSummary(
+                        transfer_id=t.id,
+                        status=t.status,
+                        reason=t.reason,
+                        handoff_summary=t.handoff_summary,
+                        requested_at=_utc(t.requested_at),
+                        accepted_at=_utc(t.accepted_at) if t.accepted_at else None,
+                        connected_at=_utc(t.connected_at) if t.connected_at else None,
+                        ended_at=_utc(t.ended_at) if t.ended_at else None,
+                        failure_reason=t.failure_reason,
+                        assigned_employee_id=t.assigned_employee_id,
+                        assigned_employee_name=who(t.assigned_employee_id),
+                        resolution_status=t.resolution_status,
+                        resolution_summary=t.resolution_summary,
+                        resolution_next_action=t.resolution_next_action,
+                        resolution_by_name=who(t.resolution_by),
+                        resolution_at=_utc(t.resolution_at) if t.resolution_at else None,
+                        cleanup_notice=cleanup_notice(t),
+                    )
+                    for t in attempts
+                ],
+                durations=call_timeline.durations(call, attempts),
+            ) if attempts else None
         item.call_reference = call_reference(call.call_number)
         item.caller_type = "registered" if call.user_id else "guest"
         item.customer_spoke = (
@@ -642,4 +732,4 @@ def call_stats(session: Annotated[Session, Depends(get_session)]) -> CallStats:
 def get_call(
     call_id: uuid.UUID, session: Annotated[Session, Depends(get_session)]
 ) -> CallResponse:
-    return CallResponse(call=_out(session, [_load(session, call_id)])[0])
+    return CallResponse(call=_out(session, [_load(session, call_id)], detail=True)[0])

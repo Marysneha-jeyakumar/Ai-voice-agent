@@ -3,13 +3,19 @@ import { Video } from "lucide-react";
 
 import { dashboardHref } from "@/components/employee/tabs";
 import { Button, Card, DefinitionList, EmptyState, ErrorMessage, Input, Pagination, Select, StatCard, StatusBadge, Table, Td, Th } from "@/components/ui";
-import { BackendError, describeBackendError, type CallItem } from "@/lib/backend";
+import { ResolutionForm } from "@/components/employee/resolution-form";
+import { BackendError, describeBackendError, type CallItem, type TransferAttempt } from "@/lib/backend";
 import { PAGE_SIZE, getCall, getCallStats, getCalls, type CallFilters } from "@/lib/data";
+import { requireEmployee } from "@/lib/session";
 import {
   CALL_OUTCOME_LABELS,
   CALL_STATUS_LABELS,
   END_REASON_LABELS,
   LANGUAGE_LABELS,
+  RESOLUTION_LABELS,
+  TRANSFER_STATUS_LABELS,
+  durationText,
+  handlingText,
   callTitle,
   callerName,
   formatDateTime,
@@ -106,7 +112,7 @@ export async function CallsSection({ params }: { params: CallParams }) {
         <>
           <Table>
             <thead>
-              <tr><Th>Call</Th><Th>Caller</Th><Th>Type</Th><Th>Date and time</Th><Th>Duration</Th><Th>Language</Th><Th>Status</Th><Th>Outcome</Th><Th>Follow-up</Th><Th /></tr>
+              <tr><Th>Call</Th><Th>Caller</Th><Th>Type</Th><Th>Handling</Th><Th>Date and time</Th><Th>Duration</Th><Th>Language</Th><Th>Status</Th><Th>Outcome</Th><Th>Follow-up</Th><Th /></tr>
             </thead>
             <tbody>
               {data.items.map((item) => (
@@ -114,6 +120,7 @@ export async function CallsSection({ params }: { params: CallParams }) {
                   <Td className="font-medium">{item.call_reference}</Td>
                   <Td>{callerName(item)}</Td>
                   <Td>{item.caller_type === "registered" ? "Registered" : "Guest"}</Td>
+                  <Td>{handlingText(item.handling_type, item.human_requested)}</Td>
                   <Td>{formatDateTime(item.started_at)}</Td>
                   <Td>{formatDuration(item.duration_seconds)}</Td>
                   <Td>{LANGUAGE_LABELS[item.language ?? ""] ?? "-"}</Td>
@@ -145,6 +152,8 @@ async function CallPanel({ callId, closeHref }: { callId: string; closeHref: str
   }
 
   const named = call.customer_name ?? call.account_name ?? call.account_email;
+  // The signed-in employee's id (server side only): only the employee who took a call may edit its notes.
+  const me = (await requireEmployee()).user.id ?? "";
 
   return (
     <section aria-label="Call details" className="mb-6 rounded-xl border-2 border-brand/30 bg-white p-4 shadow-sm sm:p-5">
@@ -209,6 +218,7 @@ async function CallPanel({ callId, closeHref }: { callId: string; closeHref: str
             </p>
           )}
         </Card>
+        {call.human && <HumanAssistance call={call} me={me} />}
         <Card title="Related records">
           <DefinitionList items={[
             ["Enquiry", call.lead_id ? (
@@ -226,3 +236,82 @@ async function CallPanel({ callId, closeHref }: { callId: string; closeHref: str
     </section>
   );
 }
+
+/** Every request for a team member on this call (the call row is never duplicated), the derived durations,
+ * the assigned employee's own notes, and a small cleanup indicator. */
+function HumanAssistance({ call, me }: { call: CallItem; me: string }) {
+  const human = call.human;
+  if (!human) return null;
+  const connected = human.attempts.find((attempt) => attempt.connected_at);
+  const d = human.durations;
+
+  return (
+    <Card title="Human assistance" className="lg:col-span-2">
+      <p className="mb-3 text-sm text-slate-800">
+        <span className="font-medium">{handlingText(call.handling_type, call.human_requested)}</span>
+        {call.handling_type === "ai_only" && " - a team member was requested but never connected."}
+      </p>
+
+      <div className="grid gap-3">
+        {human.attempts.map((attempt, index) => <AttemptRow key={attempt.transfer_id} attempt={attempt} number={index + 1} total={human.attempts.length} />)}
+      </div>
+
+      {connected && (
+        <>
+          <h3 className="mb-2 mt-4 text-sm font-semibold text-slate-900">Time</h3>
+          <DefinitionList items={[
+            ["Total call", durationText(d.total_seconds)],
+            ["Before a team member connected", durationText(d.time_to_human_seconds)],
+            ["Waiting for a team member", durationText(d.transfer_wait_seconds)],
+            ["Employee connecting", durationText(d.employee_connection_seconds)],
+            ["Team member conversation", durationText(d.human_conversation_seconds)],
+          ]} />
+          {d.timeline.length > 0 && (
+            <p className="mt-2 text-xs text-slate-500">
+              {d.timeline.map((part) => `${part.label}: ${durationText(part.seconds)}`).join(" · ")}. The waiting time overlaps the assistant&apos;s conversation and is not added to it. The exact moment the assistant left is not recorded.
+            </p>
+          )}
+
+          <h3 className="mb-2 mt-4 text-sm font-semibold text-slate-900">Employee notes</h3>
+          {connected.resolution_status ? (
+            <DefinitionList items={[
+              ["Resolution", RESOLUTION_LABELS[connected.resolution_status] ?? label(connected.resolution_status)],
+              ["Summary", connected.resolution_summary ?? "None"],
+              ["Next action", connected.resolution_next_action ?? "None"],
+              ["Saved by", `${connected.resolution_by_name ?? "A team member"}${connected.resolution_at ? `, ${formatDateTime(connected.resolution_at)}` : ""}`],
+            ]} />
+          ) : (
+            <p className="text-sm text-slate-600">No notes yet. Notes are optional.</p>
+          )}
+          {connected.assigned_employee_id === me && (
+            <div className="mt-3 rounded-lg border border-slate-200 p-3">
+              <ResolutionForm transferId={connected.transfer_id} status={connected.resolution_status} summary={connected.resolution_summary} nextAction={connected.resolution_next_action} />
+            </div>
+          )}
+        </>
+      )}
+    </Card>
+  );
+}
+
+function AttemptRow({ attempt, number, total }: { attempt: TransferAttempt; number: number; total: number }) {
+  return (
+    <div className="rounded-lg border border-slate-200 p-3 text-sm">
+      <div className="mb-1 flex flex-wrap items-center gap-2">
+        <span className="font-medium">{total > 1 ? `Request ${number}` : "Request"}</span>
+        <StatusBadge status={attempt.status} text={TRANSFER_STATUS_LABELS[attempt.status] ?? label(attempt.status)} />
+        {attempt.cleanup_notice && <span className="text-xs text-amber-800">{attempt.cleanup_notice}</span>}
+      </div>
+      <DefinitionList items={[
+        ["Reason", attempt.reason],
+        ["Assigned employee", attempt.assigned_employee_name ?? "None"],
+        ["Requested", formatDateTime(attempt.requested_at)],
+        ["Accepted", attempt.accepted_at ? formatDateTime(attempt.accepted_at) : "Not accepted"],
+        ["Connected", attempt.connected_at ? formatDateTime(attempt.connected_at) : "Never connected"],
+        ["Ended", attempt.ended_at ? formatDateTime(attempt.ended_at) : "Not recorded"],
+        ...(attempt.failure_reason && !attempt.connected_at ? ([["Why it did not connect", label(attempt.failure_reason)]] as [string, string][]) : []),
+      ]} />
+    </div>
+  );
+}
+

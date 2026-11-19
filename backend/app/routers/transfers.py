@@ -223,6 +223,40 @@ def decline_transfer(
     return DeclineResponse(result=outcome.result, transfer_id=outcome.transfer_id)  # type: ignore[arg-type]
 
 
+class ResolutionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    employee_id: uuid.UUID  # the website server's verified session user
+    status: Literal["resolved", "follow_up_required", "unresolved"]
+    summary: str | None = Field(default=None, max_length=2000)
+    next_action: str | None = Field(default=None, max_length=500)
+
+
+class ResolutionResponse(BaseModel):
+    success: bool = True
+    transfer_id: uuid.UUID
+    resolution_status: str | None
+    resolution_summary: str | None
+    resolution_next_action: str | None
+    resolution_at: datetime | None
+
+
+@router.put("/{transfer_id}/resolution", response_model=ResolutionResponse)
+def save_transfer_resolution(
+    transfer_id: uuid.UUID, body: ResolutionBody, session: Annotated[Session, Depends(get_session)]
+) -> ResolutionResponse:
+    """The assigned employee's own notes after the human conversation (optional, repeatable)."""
+
+    t = transfers.save_resolution(session, transfer_id, body.employee_id, body.status, body.summary, body.next_action)
+    return ResolutionResponse(
+        transfer_id=t.id,
+        resolution_status=t.resolution_status,
+        resolution_summary=t.resolution_summary,
+        resolution_next_action=t.resolution_next_action,
+        resolution_at=t.resolution_at,
+    )
+
+
 class StatusResponse(BaseModel):
     success: bool = True
     transfer: TransferOut

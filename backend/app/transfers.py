@@ -790,3 +790,38 @@ def complete(session: Session, transfer_id: uuid.UUID, employee_id: uuid.UUID, r
     session.commit()
     transfer_cleanup.reconcile(session, now, force=True)
     return transfer, result
+
+
+# ---- the employee's resolution note (phase 3) --------------------------------------------------------------------
+
+
+def save_resolution(
+    session: Session,
+    transfer_id: uuid.UUID,
+    employee_id: uuid.UUID,
+    status: str,
+    summary: str | None,
+    next_action: str | None,
+    now: datetime | None = None,
+) -> HumanTransferRequest:
+    """The ASSIGNED employee records how the human conversation went. Human-authored and separate from the
+    AI summary and the call's business outcome. Optional, repeatable (the same row is updated, never
+    duplicated), allowed after the call has ended, and it touches nothing but the resolution columns: the
+    call, the transfer's status and the call outcome stay exactly as they were."""
+
+    now = now or utcnow()
+    require_employee(session, employee_id)
+    transfer = _locked(session, transfer_id)
+    if transfer.assigned_employee_id != employee_id:
+        session.rollback()
+        raise ApiError(403, "not_assigned", "Only the team member who took this call can save its notes.")
+    if transfer.connected_at is None:
+        session.rollback()
+        raise ApiError(409, "no_human_call", "Notes can only be added after a human conversation took place.")
+
+    transfer.resolution_status = status
+    transfer.resolution_summary = (summary or "").strip() or None
+    transfer.resolution_next_action = (next_action or "").strip() or None
+    transfer.resolution_by, transfer.resolution_at = employee_id, now
+    session.commit()
+    return transfer

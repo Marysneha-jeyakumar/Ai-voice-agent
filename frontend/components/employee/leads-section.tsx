@@ -7,7 +7,7 @@ import { MeetingControl } from "@/components/meeting-control";
 import { Button, Card, DefinitionList, EmptyState, ErrorMessage, Input, Pagination, Select, StatusBadge, Table, Td, Th } from "@/components/ui";
 import { BackendError, describeBackendError } from "@/lib/backend";
 import { PAGE_SIZE, getLead, getLeads } from "@/lib/data";
-import { LANGUAGE_LABELS, LEAD_STATUS_LABELS, formatDateTime, formatRange, invitationDiffers, label } from "@/lib/format";
+import { LANGUAGE_LABELS, LEAD_STATUS_LABELS, TRANSFER_STATUS_LABELS, formatDateTime, formatRange, invitationDiffers, label } from "@/lib/format";
 
 export interface LeadParams {
   search: string;
@@ -160,6 +160,12 @@ async function LeadPanel({ leadId, closeHref }: { leadId: string; closeHref: str
                   {call.key_points?.length ? <ul className="list-disc pl-5">{call.key_points.map((point) => <li key={point}>{point}</li>)}</ul> : null}
                 </>
               ) : <p className="text-slate-600">No summary ({label(call.summary_status)}).</p>}
+              {lead.human_transfer && (
+                <p className="rounded-lg bg-slate-50 p-2 text-slate-800">
+                  Asked for a team member on {lead.human_transfer.call_reference}: {lead.human_transfer.reason} ({TRANSFER_STATUS_LABELS[lead.human_transfer.status] ?? label(lead.human_transfer.status)}, {formatDateTime(lead.human_transfer.requested_at)}).
+                  {lead.follow_up_requested ? " The customer asked to be followed up." : ""}
+                </p>
+              )}
             </div>
           ) : <p className="text-sm text-slate-600">No call is linked to this enquiry.</p>}
         </Card>

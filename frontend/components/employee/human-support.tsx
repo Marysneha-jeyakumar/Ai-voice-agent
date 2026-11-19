@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Headset, PhoneCall } from "lucide-react";
 
-import { acceptTransfer, declineTransfer, pollTransfers, sendHeartbeat, setAvailability } from "@/app/employee/actions";
+import { acceptTransfer, declineTransfer, joinHumanCall, pollTransfers, sendHeartbeat, setAvailability } from "@/app/employee/actions";
+import { HumanCall } from "@/components/employee/human-call";
 import { Button, Card, ErrorMessage, StatusBadge } from "@/components/ui";
 import { LANGUAGE_LABELS, label } from "@/lib/format";
 import {
@@ -37,6 +38,8 @@ export function HumanSupport() {
   const [notice, setNotice] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  // The call this employee has joined (token and room details come from the server action only).
+  const [joined, setJoined] = useState<{ transferId: string; callReference: string; token: string; serverUrl: string } | null>(null);
 
   // Applies a backend answer from the poll. A failed poll keeps what is shown and tries again.
   const apply = useCallback((result: TransferActionResult) => {
@@ -169,6 +172,42 @@ export function HumanSupport() {
     }
   }
 
+  async function joinCall(item: IncomingTransfer) {
+    if (working || inCall) return;
+    setWorking(item.transfer_id);
+    setError(null);
+    try {
+      // Ask for the microphone first: a refusal is explained here, and the customer keeps the assistant.
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach((track) => track.stop());
+      } catch {
+        setError("Microphone access is needed to join. Allow it in the browser's address bar and try again.");
+        return;
+      }
+      const result = await joinHumanCall(item.transfer_id);
+      if (result.ok && result.token && result.serverUrl) {
+        setJoined({ transferId: item.transfer_id, callReference: result.callReference ?? item.call_reference, token: result.token, serverUrl: result.serverUrl });
+      } else {
+        setError(refusalText(result.code, result.message));
+      }
+    } catch {
+      setError("The call could not be joined. Please try again.");
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  function callClosed(message: string | null) {
+    setJoined(null);
+    setActive(null);
+    setNotice(message);
+  }
+
+  // If the backend says the assignment is gone (the customer cancelled, it expired), the call panel is
+  // simply no longer shown, which also leaves the room.
+  const inCall = joined !== null && active !== null;
+
   const status = presence?.status ?? null;
 
   return (
@@ -207,12 +246,21 @@ export function HumanSupport() {
       {error && <ErrorMessage>{error}</ErrorMessage>}
       {notice && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">{notice}</p>}
 
-      {active && (
+      {inCall && joined && (
+        <HumanCall key={joined.transferId} transferId={joined.transferId} callReference={joined.callReference} token={joined.token} serverUrl={joined.serverUrl} onClosed={callClosed} />
+      )}
+
+      {active && !inCall && (
         <Card>
           <h3 className="mb-1 flex items-center gap-2 text-sm font-semibold text-slate-900">
             <PhoneCall className="size-4 text-brand" aria-hidden /> Call accepted: {active.call_reference}
           </h3>
-          <p className="text-sm text-slate-700">Awaiting human connection. This assignment is released in {secondsLeft(active.connect_deadline_at, now)}s if no connection is made.</p>
+          <p className="text-sm text-slate-700">
+            {active.status === "connected" ? "You are connected to this call." : `Join now: this assignment is released in ${secondsLeft(active.connect_deadline_at, now)}s if no connection is made.`}
+          </p>
+          <div className="mt-3">
+            <Button onClick={() => void joinCall(active)} disabled={working !== null}>Join call</Button>
+          </div>
         </Card>
       )}
 

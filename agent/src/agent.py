@@ -1,5 +1,6 @@
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -29,6 +30,7 @@ from livekit.plugins import anthropic, azure, groq
 
 from call_tracking import create_tracker
 from contact_confirmation import ContactSession
+from human_transfer import HumanTransfer
 from language_channel import LanguageChannel
 from turn_diagnostics import attach as attach_turn_diagnostics
 
@@ -112,6 +114,21 @@ GREETINGS = {
     "ta": "வணக்கம்! TaskForce AI நிறுவனத்திற்கு உங்களை வரவேற்கிறோம். இன்று நான் உங்களுக்கு எப்படி உதவலாம்?",
     "si": "ආයුබෝවන්! TaskForce AI වෙත ඔබව සාදරයෙන් පිළිගනිමු. අද මම ඔබට කෙසේ උදව් කළ හැකිද?",
 }
+
+
+def guarded_write(function):
+    """Counts a protected write (a booking or saving the customer) while it runs, so a request for a
+    team member can wait until it finishes instead of cutting into it."""
+
+    @functools.wraps(function)
+    async def wrapper(self, *args, **kwargs):
+        self._writes_in_flight += 1
+        try:
+            return await function(self, *args, **kwargs)
+        finally:
+            self._writes_in_flight -= 1
+
+    return wrapper
 
 
 def build_stt():
@@ -1141,6 +1158,23 @@ class Assistant(Agent):
                 says so. Do not read the meeting link aloud.
 
                 =====================================
+                SPEAKING TO A TEAM MEMBER
+                =====================================
+
+                If the customer clearly asks to speak to a person,
+                call request_human_assistance. It does not wait: say
+                in one short sentence that you are checking whether a
+                team member is available, and keep helping while you
+                wait. Do not promise that someone will answer. If they
+                say never mind or cancel, call cancel_human_assistance.
+                If the tool says nobody is available or support is
+                closed, say so honestly, and follow the tool's
+                instruction about offering a follow-up (once, only
+                when asked for by that instruction). Never ask for it
+                more than once at a time. Do not use it for
+                ordinary questions.
+
+                =====================================
                 CONTACT CONFIRMATION ON SCREEN
                 =====================================
 
@@ -1201,6 +1235,9 @@ class Assistant(Agent):
         self.current_language = "en"
         self._language_lock = asyncio.Lock()
         self.language_channel = LanguageChannel(self)
+        self._writes_in_flight = 0
+        # Handing the customer to a team member (built when the call starts; see human_transfer.py).
+        self.human: HumanTransfer | None = None
 
         # Lead capture bookkeeping, kept only in memory for this call.
         # Fingerprint (a hash, never the details) -> idempotency key. A retry of the
@@ -1431,6 +1468,7 @@ class Assistant(Agent):
 
 
     @function_tool
+    @guarded_write
     async def book_demo_appointment(
         self,
         context: RunContext,
@@ -1565,6 +1603,7 @@ class Assistant(Agent):
 
 
     @function_tool
+    @guarded_write
     async def capture_customer_lead(
         self,
         context: RunContext,
@@ -1765,6 +1804,46 @@ class Assistant(Agent):
 
 
     @function_tool
+    async def request_human_assistance(
+        self,
+        context: RunContext,
+        reason: str,
+        customer_context: str,
+    ) -> str:
+        """Ask for a team member to take over the call. Use ONLY when the customer clearly asks to speak
+        to a person, a human, an agent or a team member. It does not wait for an answer: tell the
+        customer you are checking availability and keep talking to them meanwhile.
+
+        Args:
+            reason: Why the customer wants a person, in a few words.
+            customer_context: One short factual sentence from what the customer actually said, to help
+                the team member. An empty string if there is nothing useful. Never invent anything and
+                never include phone numbers or email addresses.
+        """
+
+        if self.human is None:
+            return "UNAVAILABLE: connecting to a team member is not possible on this call. Say so and keep helping."
+        return await self.human.request(reason, customer_context)
+
+    @function_tool
+    async def cancel_human_assistance(self, context: RunContext) -> str:
+        """Cancel a pending request for a team member. Use when the customer says never mind, cancel,
+        or that they no longer want to speak to a person while you are checking availability."""
+
+        if self.human is None:
+            return "NOTHING TO CANCEL."
+        return await self.human.cancel()
+
+    @function_tool
+    async def decline_follow_up(self, context: RunContext) -> str:
+        """The customer said no to being contacted later after a team member could not be reached. Call it
+        so you do not ask again. It saves nothing and creates no customer or lead."""
+
+        if self.human is not None:
+            self.human.callback_declined = True
+        return "OK: no follow-up will be arranged. Acknowledge briefly in their language and carry on helping."
+
+    @function_tool
     async def switch_to_english(
         self,
         context: RunContext,
@@ -1948,6 +2027,29 @@ async def my_agent(ctx: JobContext):
     chosen = attributes.get("language")
     if chosen in LANGUAGES:
         await assistant._switch_language(chosen)
+
+    # Speech recognition listens only to THIS customer. A team member joining later is a different
+    # participant, so their voice never reaches the assistant's speech recognition.
+    if assistant.contact.web and participant is not None:
+        try:
+            session.room_io.set_participant(participant.identity)
+        except Exception:
+            logger.warning("Could not bind the assistant to the customer explicitly")
+
+        async def leave_after_handoff() -> None:
+            await session.aclose()  # the room is left alone: delete_room_on_close stays False
+            ctx.shutdown("handed over to a team member")
+
+        assistant.human = HumanTransfer(
+            session_getter=lambda: session,
+            tracker_getter=lambda: tracker,
+            language_getter=lambda: assistant.current_language,
+            backend=lambda: (backend_api_url(), agent_api_key()),
+            writes_in_flight=lambda: assistant._writes_in_flight,
+            on_handed_off=leave_after_handoff,
+        )
+        assistant.human.attach(room=ctx.room, participant=participant, api=getattr(ctx, "api", None))
+        ctx.add_shutdown_callback(lambda *_: assistant.human.close())
 
 
     # ========================================================

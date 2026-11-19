@@ -171,6 +171,10 @@ def test_tools_and_models_are_registered_and_unchanged():
         "switch_to_english",
         "switch_to_tamil",
         "switch_to_sinhala",
+        # Human transfer tools (added with the human-transfer feature).
+        "request_human_assistance",
+        "cancel_human_assistance",
+        "decline_follow_up",
     }
     assert assistant.llm.model == "claude-sonnet-4-6"
     assert "search_company_information" in assistant.instructions

@@ -65,7 +65,7 @@ test("every server action re-checks that the caller is an employee", () => {
   const actions = [...source.matchAll(/export async function (\w+)\([^)]*\)[^{]*\{\s*(await \w+\(\);)/g)];
 
   assert.deepEqual(actions.map((a) => a[1]).sort(), [
-    "acceptTransfer", "declineTransfer", "pollTransfers", "retryNotification", "sendHeartbeat", "setAvailability", "setMeetingStatus", "updateLead",
+    "acceptTransfer", "confirmHumanReady", "declineTransfer", "endHumanCall", "joinHumanCall", "pollTransfers", "retryNotification", "saveResolution", "sendHeartbeat", "setAvailability", "setMeetingStatus", "updateLead",
   ]);
   for (const [, name, first] of actions) assert.equal(first, "await requireEmployee();", name);
 });

@@ -118,3 +118,38 @@ export function callDateRange(from: string | undefined, to: string | undefined):
     ...(to && day.test(to) ? { started_to: `${to}T23:59:59+05:30` } : {}),
   };
 }
+
+// ---- human assistance in call history ----------------------------------------------------------------
+
+export const HANDLING_LABELS: Record<string, string> = { ai_only: "AI only", ai_human: "AI + Human" };
+
+export const TRANSFER_STATUS_LABELS: Record<string, string> = {
+  waiting: "Waiting",
+  accepted: "Accepted",
+  connecting: "Connecting",
+  connected: "Connected",
+  completed: "Completed",
+  cancelled: "Cancelled",
+  declined: "Declined",
+  timed_out: "No answer",
+  failed: "Failed",
+  unavailable: "Nobody available",
+};
+
+export const RESOLUTION_LABELS: Record<string, string> = {
+  resolved: "Resolved",
+  follow_up_required: "Follow-up required",
+  unresolved: "Unresolved",
+};
+
+/** A duration, or "Not available" when it could not be worked out reliably (never a guess or a negative). */
+export function durationText(seconds: number | null | undefined): string {
+  return seconds == null || seconds < 0 ? "Not available" : formatDuration(seconds);
+}
+
+/** For the call table: only a real human connection is "AI + Human". */
+export function handlingText(handling: string, humanRequested: boolean): string {
+  const base = HANDLING_LABELS[handling] ?? "AI only";
+  return handling === "ai_only" && humanRequested ? `${base} (human requested)` : base;
+}
+

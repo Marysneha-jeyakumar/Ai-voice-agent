@@ -120,7 +120,7 @@ test("every human-support server action checks the employee first and takes the 
   for (const name of ["setAvailability", "sendHeartbeat", "pollTransfers", "acceptTransfer", "declineTransfer"]) {
     const start = source.indexOf(`export async function ${name}`);
     assert.ok(start >= 0, name);
-    const body = source.slice(start, source.indexOf("\n}\n", start));
+    const body = source.slice(start, source.indexOf("\n}", start));
     assert.match(body, /await requireEmployee\(\);\s*\n\s*const employeeId = await sessionEmployeeId\(\);/, `${name} checks the role, then reads the session id`);
     assert.equal(/formData|employee_id: (?!employeeId)/.test(body), false, `${name} never uses a browser-supplied employee id`);
   }

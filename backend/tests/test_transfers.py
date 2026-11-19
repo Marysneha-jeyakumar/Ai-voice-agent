@@ -1308,3 +1308,46 @@ def test_postgresql_cleanup_state_survives_a_new_session_and_a_failed_attempt_st
         row = fresh.get(HumanTransferRequest, transfer)
         assert (row.cleanup_status, row.cleanup_remaining, row.cleanup_attempts) == ("pending", "employee", 1)
         assert row.cleanup_next_attempt_at is not None and "could not be reached" in row.cleanup_error
+
+
+def test_postgresql_resolution_notes_are_one_row_under_concurrent_saves_and_the_database_enforces_the_values(pg):
+    emp, call, transfer = pg_connected(pg)
+    with pg() as session:
+        transfers.complete(session, transfer, emp, "employee_ended")
+
+    def saving(index):
+        def job():
+            with pg() as session:
+                return transfers.save_resolution(session, transfer, emp, "resolved", f"note {index}", None)
+
+        return job
+
+    results = race([saving(i) for i in range(6)])
+
+    assert all(isinstance(r, HumanTransferRequest) for r in results), results
+    with pg() as session:
+        row = session.get(HumanTransferRequest, transfer)
+        assert row.resolution_summary.startswith("note ") and row.resolution_by == emp and row.resolution_at is not None
+        assert session.scalar(select(func.count()).select_from(HumanTransferRequest)) == 1
+        assert session.get(CallRecord, call).status == "completed"  # the finished call is untouched
+
+        row.resolution_status = "bogus"
+        with pytest.raises(IntegrityError):  # the database refuses values outside the agreed list
+            session.commit()
+        session.rollback()
+        row = session.get(HumanTransferRequest, transfer)
+        row.resolution_summary = "x" * 2001
+        with pytest.raises(IntegrityError):
+            session.commit()
+
+
+def test_postgresql_only_the_assigned_employee_can_save_notes(pg):
+    emp, call, transfer = pg_connected(pg)
+    other = make_user(pg, "emp-other")
+
+    with pg() as session, pytest.raises(ApiError) as error:
+        transfers.save_resolution(session, transfer, other, "resolved", "mine now", None)
+
+    assert error.value.code == "not_assigned"
+    with pg() as session:
+        assert session.get(HumanTransferRequest, transfer).resolution_summary is None
