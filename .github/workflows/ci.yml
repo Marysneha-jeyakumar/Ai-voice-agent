@@ -46,7 +46,7 @@ jobs:
       - name: Lint
         run: uv run ruff check .
       - name: Tests (live tests are skipped because they need paid APIs)
-        run: uv run pytest tests -q
+        run: uv run pytest tests -q -rs
         env:
           # Test-only values. Nothing real is called: the tests use mocks.
           RUN_LIVE_TESTS: "0"
@@ -89,7 +89,7 @@ jobs:
       - name: Lint
         run: uv run ruff check .
       - name: Tests
-        run: uv run pytest -q
+        run: uv run pytest -q -rs
         env:
           TEST_DATABASE_URL: postgresql+psycopg://ci:ci-test-only@localhost:5432/taskforce_test
 
