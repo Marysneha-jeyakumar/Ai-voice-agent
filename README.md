@@ -1,7 +1,7 @@
 
-# TaskForce AI – Multilingual Voice Agent
+# Multilingual Voice Agent
 
-An AI-powered multilingual receptionist for TaskForce AI.
+An AI-powered multilingual receptionist.
 
 ## Technology Stack
 
